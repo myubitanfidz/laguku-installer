@@ -244,8 +244,8 @@ class FullAudioResolver(
             val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 instanceFollowRedirects = true
-                connectTimeout = 5_000
-                readTimeout = 6_000
+                connectTimeout = 2_500
+                readTimeout = 3_500
                 setRequestProperty("User-Agent", "LagukuMusicInstaller/1.0 (Android)")
                 setRequestProperty("Accept", "application/json")
             }
