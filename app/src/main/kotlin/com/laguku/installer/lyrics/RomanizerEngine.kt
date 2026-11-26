@@ -140,11 +140,16 @@ object RomanizerEngine {
         return if (hasCjk) ScriptType.CJK else ScriptType.LATIN
     }
 
+    private const val ICU_TRANSLITERATION_ID = "Any-Latin; NFD; [:Nonspacing Mark:] Remove; NFC"
+
     /**
      * Transliterates [text] when it contains non-Latin script, or returns `null` for Latin text.
+     * Uses Android native `android.icu.text.Transliterator` on API 29+ with pure-Kotlin fallback on JVM.
      */
     fun romanizeIfNonLatin(text: String): String? {
         if (!ThreeLayerLyricFormatter.containsNonLatinScript(text)) return null
+
+        transliterateViaAndroidIcu(text)?.let { return it }
 
         val sb = StringBuilder(text.length * 2)
         var i = 0
@@ -213,6 +218,22 @@ object RomanizerEngine {
 
         val normalized = sb.toString().replace(Regex("""\s+"""), " ").trim()
         return normalized.takeIf { it.isNotEmpty() }
+    }
+
+    internal fun transliterateViaAndroidIcu(text: String): String? {
+        return try {
+            val transliterator = android.icu.text.Transliterator.getInstance(ICU_TRANSLITERATION_ID)
+                ?: return null
+            val raw = transliterator.transliterate(text) ?: return null
+            val normalized = raw.replace(Regex("""\s+"""), " ").trim()
+            if (normalized.isEmpty() || ThreeLayerLyricFormatter.containsNonLatinScript(normalized)) {
+                null
+            } else {
+                normalized
+            }
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     private fun appendMaybeDoubled(sb: StringBuilder, romanized: String, doubleConsonant: Boolean) {
