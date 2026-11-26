@@ -55,6 +55,51 @@ class YoutubeSubtitleFetcher(
         )
         private val INLINE_TAG_REGEX = Regex("""<[^>]+>""")
 
+        fun ensureVttFormat(url: String): String {
+            val trimmed = url.trim()
+            if (trimmed.isEmpty()) return trimmed
+            if (trimmed.contains("fmt=vtt", ignoreCase = true)) return trimmed
+            val sep = if (trimmed.contains('?')) '&' else '?'
+            return "$trimmed${sep}fmt=vtt"
+        }
+
+        fun pickBestCaptionUrl(
+            captionTracks: JSONArray?,
+            preferredLang: String? = null
+        ): String? {
+            if (captionTracks == null || captionTracks.length() == 0) return null
+            var preferredMatch: String? = null
+            var indonesianMatch: String? = null
+            var englishMatch: String? = null
+            var manualFallback: String? = null
+            var anyFallback: String? = null
+
+            for (i in 0 until captionTracks.length()) {
+                val track = captionTracks.optJSONObject(i) ?: continue
+                val baseUrl = track.optString("baseUrl", track.optString("url", "")).trim()
+                if (baseUrl.isEmpty()) continue
+                val lang = track.optString(
+                    "languageCode",
+                    track.optString("code", track.optString("language_code", ""))
+                ).lowercase()
+                val kind = track.optString("kind", "").lowercase()
+                val vttUrl = ensureVttFormat(baseUrl)
+
+                if (!preferredLang.isNullOrBlank() && lang.startsWith(preferredLang.lowercase())) {
+                    if (preferredMatch == null || kind != "asr") preferredMatch = vttUrl
+                }
+                if (lang.startsWith("id") && (indonesianMatch == null || kind != "asr")) {
+                    indonesianMatch = vttUrl
+                }
+                if (lang.startsWith("en") && (englishMatch == null || kind != "asr")) {
+                    englishMatch = vttUrl
+                }
+                if (kind != "asr" && manualFallback == null) manualFallback = vttUrl
+                if (anyFallback == null) anyFallback = vttUrl
+            }
+            return preferredMatch ?: indonesianMatch ?: englishMatch ?: manualFallback ?: anyFallback
+        }
+
         fun parseWebVtt(vttText: String): List<LyricLineInput> {
             val rawLines = vttText.replace("\r\n", "\n").replace('\r', '\n').lines()
             val parsed = ArrayList<LyricLineInput>()
