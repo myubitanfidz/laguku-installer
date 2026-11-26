@@ -59,7 +59,6 @@ class MusicInstallService : Service() {
     private val activeJobCount = AtomicInteger(0)
     private val lyricFetcher = LyricFetcher()
     private val lyricTranslator = LyricTranslator()
-    private val fullAudioResolver = FullAudioResolver()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -176,7 +175,10 @@ class MusicInstallService : Service() {
                 title = resolved.title,
                 artist = resolved.artist,
                 album = resolved.album,
-                extraTempFiles = tempFiles
+                ttmlContent = lyricPackage.ttmlText,
+                duplicatePolicy = DuplicatePolicy.REPLACE_OR_UPGRADE,
+                extraTempFiles = tempFiles,
+                taskId = taskId
             )
 
             updateTask(
@@ -189,7 +191,7 @@ class MusicInstallService : Service() {
             )
             updateNotification("Selesai: ${installed.audioFileName}", 100)
         } catch (t: Throwable) {
-            MediaStoreInstaller.cleanupTempFiles(cacheDir, tempFiles)
+            MediaStoreInstaller.cleanupTempFiles(cacheDir, tempFiles, taskId)
             val msg = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
             updateTask(taskId, InstallState.Failed(msg), 0)
             updateNotification("Gagal: $msg", 0)
@@ -207,6 +209,7 @@ class MusicInstallService : Service() {
 
     private data class LyricBundle(
         val lrcText: String,
+        val ttmlText: String,
         val syncedLines: List<com.laguku.installer.lyrics.SyncedLyricLine>
     )
 
@@ -276,9 +279,9 @@ class MusicInstallService : Service() {
                 val results = root.optJSONArray("results")
                 if (results == null || results.length() == 0) return@runCatching null
                 val item = results.getJSONObject(0)
-                val art100 = item.optString("artworkUrl100", "")
-                val art1000 = if (art100.isNotBlank()) {
-                    art100.replace("100x100bb", "1000x1000bb")
+                val rawArtUrl = item.optString("artworkUrl100", "")
+                val art1000 = if (rawArtUrl.isNotBlank()) {
+                    upgradeArtworkUrlToHighRes(rawArtUrl)
                 } else {
                     null
                 }
@@ -336,9 +339,27 @@ class MusicInstallService : Service() {
             album = meta.album
         )
         val romanizer: (String) -> String? = { RomanizerEngine.romanizeIfNonLatin(it) }
-        val lrcText = ThreeLayerLyricFormatter.formatLrc(lyricMeta, translatedLines, romanizer)
-        val synced = ThreeLayerLyricFormatter.toSyncedLyricLines(translatedLines, romanizer)
-        return LyricBundle(lrcText, synced)
+        val lrcText = ThreeLayerLyricFormatter.formatLrc(
+            metadata = lyricMeta,
+            lines = translatedLines,
+            romanizer = romanizer,
+            interpolateWordTimestamps = true
+        )
+        val ttmlText = ThreeLayerLyricFormatter.formatToTtml(
+            metadata = lyricMeta,
+            lines = translatedLines,
+            romanizer = romanizer
+        )
+        val synced = ThreeLayerLyricFormatter.toSyncedLyricLines(
+            lines = translatedLines,
+            romanizer = romanizer,
+            interpolateWordTimestamps = true
+        )
+        return LyricBundle(lrcText, ttmlText, synced)
+    }
+
+    internal fun upgradeArtworkUrlToHighRes(url: String): String {
+        return url.replace(Regex("""\d+x\d+bb"""), "1000x1000bb")
     }
 
     private fun fetchAndCropSquareCover(coverUrl: String?, title: String): ByteArray {
@@ -410,7 +431,10 @@ class MusicInstallService : Service() {
         if (isHttpUrl && FullAudioResolver.extractVideoId(queryOrUrl) == null) {
             return queryOrUrl
         }
-        val fullStream = fullAudioResolver.resolveFullAudioStream(
+        val customBackend = getSharedPreferences(FullAudioResolver.PREFS_NAME, MODE_PRIVATE)
+            .getString(FullAudioResolver.KEY_CUSTOM_BACKEND_URL, null)
+        val resolver = FullAudioResolver(customBackendUrl = customBackend)
+        val fullStream = resolver.resolveFullAudioStream(
             queryOrUrl = queryOrUrl,
             artistHint = resolved.artist,
             titleHint = resolved.title
