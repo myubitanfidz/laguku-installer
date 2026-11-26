@@ -29,6 +29,7 @@ import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.snackbar.Snackbar
+import com.laguku.installer.installer.FullAudioResolver
 import com.laguku.installer.installer.MusicInstallService
 import com.laguku.installer.model.AudioFormat
 import com.laguku.installer.model.InstallState
@@ -43,6 +44,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var rootContainer: View
     private lateinit var etSongQuery: EditText
+    private lateinit var etCustomBackendUrl: EditText
     private lateinit var tvFormatProfile: TextView
     private lateinit var queueAdapter: InstallQueueAdapter
 
@@ -59,13 +61,16 @@ class MainActivity : AppCompatActivity() {
 
         rootContainer = findViewById(R.id.rootContainer)
         etSongQuery = findViewById(R.id.etSongQuery)
+        etCustomBackendUrl = findViewById(R.id.etCustomBackendUrl)
         tvFormatProfile = findViewById(R.id.tvFormatProfile)
         val chipsContainer = findViewById<LinearLayout>(R.id.formatChipsContainer)
+        val btnSaveBackend = findViewById<View>(R.id.btnSaveBackend)
         val btnInstall = findViewById<MaterialButton>(R.id.btnInstall)
         val rvQueue = findViewById<RecyclerView>(R.id.rvInstallQueue)
 
         applyEdgeToEdgeInsets()
         setupFormatSelector(chipsContainer)
+        setupCustomBackendSettings(btnSaveBackend)
 
         queueAdapter = InstallQueueAdapter { task, completed ->
             openInLagukuPlayer(completed.audioUri, task.format.mimeType)
@@ -74,14 +79,24 @@ class MainActivity : AppCompatActivity() {
         rvQueue.adapter = queueAdapter
 
         btnInstall.setOnClickListener {
-            val query = etSongQuery.text?.toString()?.trim().orEmpty()
-            if (query.isEmpty()) {
+            val rawInput = etSongQuery.text?.toString().orEmpty()
+            val batchItems = rawInput.lines()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+
+            if (batchItems.isEmpty()) {
                 Snackbar.make(rootContainer, "Masukkan tautan atau judul lagu terlebih dahulu.", Snackbar.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
+
             requestNotificationPermissionIfNeeded()
-            MusicInstallService.enqueue(this, query, selectedFormat)
+            for (item in batchItems) {
+                MusicInstallService.enqueue(this, item, selectedFormat)
+            }
             etSongQuery.text?.clear()
+            if (batchItems.size > 1) {
+                Snackbar.make(rootContainer, "${batchItems.size} lagu ditambahkan ke antrean.", Snackbar.LENGTH_SHORT).show()
+            }
         }
 
         lifecycleScope.launch {
@@ -91,6 +106,41 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+
+        handleShareIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleShareIntent(intent)
+    }
+
+    private fun setupCustomBackendSettings(btnSaveBackend: View) {
+        val prefs = getSharedPreferences(FullAudioResolver.PREFS_NAME, MODE_PRIVATE)
+        val saved = prefs.getString(FullAudioResolver.KEY_CUSTOM_BACKEND_URL, "").orEmpty()
+        etCustomBackendUrl.setText(saved)
+
+        btnSaveBackend.setOnClickListener {
+            val url = etCustomBackendUrl.text?.toString()?.trim().orEmpty()
+            prefs.edit().putString(FullAudioResolver.KEY_CUSTOM_BACKEND_URL, url).apply()
+            val msg = if (url.isEmpty()) {
+                "Backend kustom dikosongkan (pakai daftar default)."
+            } else {
+                "Backend kustom disimpan: $url"
+            }
+            Snackbar.make(rootContainer, msg, Snackbar.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun handleShareIntent(incoming: Intent?) {
+        if (incoming?.action != Intent.ACTION_SEND) return
+        val sharedRaw = incoming.getStringExtra(Intent.EXTRA_TEXT) ?: return
+        val extracted = FullAudioResolver.extractSharedQuery(sharedRaw) ?: return
+        incoming.removeExtra(Intent.EXTRA_TEXT)
+        requestNotificationPermissionIfNeeded()
+        MusicInstallService.enqueue(this, extracted, selectedFormat)
+        Snackbar.make(rootContainer, "Ditambahkan dari Share Sheet: $extracted", Snackbar.LENGTH_SHORT).show()
     }
 
     private fun applyEdgeToEdgeInsets() {
