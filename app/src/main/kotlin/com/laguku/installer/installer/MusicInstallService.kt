@@ -19,6 +19,7 @@ import androidx.core.content.ContextCompat
 import com.laguku.installer.lyrics.LyricFetcher
 import com.laguku.installer.lyrics.LyricLineInput
 import com.laguku.installer.lyrics.LyricMetadata
+import com.laguku.installer.lyrics.LyricTranslator
 import com.laguku.installer.lyrics.RomanizerEngine
 import com.laguku.installer.lyrics.ThreeLayerLyricFormatter
 import com.laguku.installer.model.AudioFormat
@@ -57,6 +58,7 @@ class MusicInstallService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeJobCount = AtomicInteger(0)
     private val lyricFetcher = LyricFetcher()
+    private val lyricTranslator = LyricTranslator()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -127,15 +129,25 @@ class MusicInstallService : Service() {
             val lyricPackage = buildThreeLayerLyrics(resolved)
 
             updateTask(taskId, InstallState.Downloading(45), 45)
-            updateNotification("Memproses audio ${format.displayName}...", 45)
+            updateNotification("Mengunduh & mengonversi ${format.displayName}...", 45)
             val coverBytes = fetchAndCropSquareCover(resolved.coverUrl, resolved.title)
 
-            val tempAudio = File(cacheDir, "laguku_tmp_${taskId}.${format.extension}")
-            tempFiles.add(tempAudio)
-            acquireOrSynthesizeAudio(queryOrUrl, format, tempAudio) { pct ->
+            val audioSourceUrl = resolvePlayableAudioUrl(queryOrUrl, resolved)
+                ?: throw IllegalStateException(
+                    "Sumber audio nyata tidak ditemukan untuk \"${resolved.title}\". " +
+                        "Tempel tautan audio langsung atau judul lagu yang tersedia."
+                )
+
+            val tempAudio = AudioPipelineProcessor.processAudio(
+                sourceUrl = audioSourceUrl,
+                targetFormat = format,
+                workDir = cacheDir,
+                taskId = taskId
+            ) { pct ->
                 val mapped = 45 + (pct * 30 / 100)
                 updateTask(taskId, InstallState.Downloading(mapped), mapped)
             }
+            tempFiles.add(tempAudio)
 
             updateTask(taskId, InstallState.Tagging, 80)
             updateNotification("Menanamkan tag & sampul 1:1...", 80)
@@ -188,7 +200,8 @@ class MusicInstallService : Service() {
         val artist: String,
         val album: String,
         val year: String,
-        val coverUrl: String?
+        val coverUrl: String?,
+        val previewAudioUrl: String? = null
     )
 
     private data class LyricBundle(
@@ -259,12 +272,14 @@ class MusicInstallService : Service() {
                 }
                 val releaseDate = item.optString("releaseDate", "")
                 val year = if (releaseDate.length >= 4) releaseDate.substring(0, 4) else "2026"
+                val previewAudioUrl = item.optString("previewUrl", "").takeIf { it.isNotBlank() }
                 ResolvedTrackMetadata(
                     title = item.optString("trackName", guess.title).ifBlank { guess.title },
                     artist = item.optString("artistName", guess.artist).ifBlank { guess.artist },
                     album = item.optString("collectionName", guess.album).ifBlank { guess.album },
                     year = year,
-                    coverUrl = art1000
+                    coverUrl = art1000,
+                    previewAudioUrl = previewAudioUrl
                 )
             } finally {
                 conn.disconnect()
@@ -301,14 +316,16 @@ class MusicInstallService : Service() {
             }
         }
 
+        val translatedLines = lyricTranslator.translateLinesToIndonesian(parsedLines)
+
         val lyricMeta = LyricMetadata(
             title = meta.title,
             artist = meta.artist,
             album = meta.album
         )
         val romanizer: (String) -> String? = { RomanizerEngine.romanizeIfNonLatin(it) }
-        val lrcText = ThreeLayerLyricFormatter.formatLrc(lyricMeta, parsedLines, romanizer)
-        val synced = ThreeLayerLyricFormatter.toSyncedLyricLines(parsedLines, romanizer)
+        val lrcText = ThreeLayerLyricFormatter.formatLrc(lyricMeta, translatedLines, romanizer)
+        val synced = ThreeLayerLyricFormatter.toSyncedLyricLines(translatedLines, romanizer)
         return LyricBundle(lrcText, synced)
     }
 
@@ -376,49 +393,11 @@ class MusicInstallService : Service() {
         return bmp
     }
 
-    private fun acquireOrSynthesizeAudio(
-        queryOrUrl: String,
-        format: AudioFormat,
-        outFile: File,
-        onProgress: (Int) -> Unit
-    ) {
-        val directDownload = (queryOrUrl.startsWith("http://") || queryOrUrl.startsWith("https://")) &&
-            listOf(".flac", ".mp3", ".m4a", ".opus", ".wav").any { queryOrUrl.lowercase().contains(it) }
-
-        if (directDownload) {
-            val downloaded = runCatching {
-                val conn = (URL(queryOrUrl).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 10_000
-                    readTimeout = 20_000
-                }
-                try {
-                    if (conn.responseCode !in 200..299) return@runCatching false
-                    val total = conn.contentLengthLong.coerceAtLeast(1L)
-                    conn.inputStream.use { input ->
-                        outFile.outputStream().use { out ->
-                            val buf = ByteArray(16 * 1024)
-                            var copied = 0L
-                            while (true) {
-                                val read = input.read(buf)
-                                if (read <= 0) break
-                                out.write(buf, 0, read)
-                                copied += read
-                                onProgress(((copied * 100) / total).toInt().coerceIn(0, 100))
-                            }
-                        }
-                    }
-                    true
-                } finally {
-                    conn.disconnect()
-                }
-            }.getOrDefault(false)
-            if (downloaded) return
+    private fun resolvePlayableAudioUrl(queryOrUrl: String, resolved: ResolvedTrackMetadata): String? {
+        if (queryOrUrl.startsWith("http://") || queryOrUrl.startsWith("https://")) {
+            return queryOrUrl
         }
-
-        // Fallback container synthesis so pipeline remains self-contained and valid per container spec
-        onProgress(50)
-        outFile.writeBytes(buildMinimalContainer(format))
-        onProgress(100)
+        return resolved.previewAudioUrl
     }
 
     private fun injectBinaryTags(file: File, format: AudioFormat, tags: AudioTagData) {
@@ -429,101 +408,6 @@ class MusicInstallService : Service() {
             AudioFormat.WAV -> Id3v2Tagger.writeWavTags(file, tags)
             AudioFormat.M4A -> Mp4AtomTagger.writeMp4Tags(file, tags)
         }
-    }
-
-    private fun buildMinimalContainer(format: AudioFormat): ByteArray {
-        return when (format) {
-            AudioFormat.FLAC -> ByteArrayOutputStream().apply {
-                write("fLaC".toByteArray(StandardCharsets.US_ASCII))
-                write(0x80)
-                write(0x00)
-                write(0x00)
-                write(34)
-                write(ByteArray(34))
-                write(byteArrayOf(0xFF.toByte(), 0xF8.toByte(), 0x69, 0x00))
-            }.toByteArray()
-
-            AudioFormat.MP3 -> byteArrayOf(0xFF.toByte(), 0xFB.toByte(), 0x90.toByte(), 0x00)
-
-            AudioFormat.WAV -> ByteArrayOutputStream().apply {
-                write("RIFF".toByteArray(StandardCharsets.US_ASCII))
-                writeLeInt(36)
-                write("WAVE".toByteArray(StandardCharsets.US_ASCII))
-                write("fmt ".toByteArray(StandardCharsets.US_ASCII))
-                writeLeInt(16)
-                // PCM format (1), mono (1), 44100 Hz, 88200 byteRate, blockAlign 2, 16-bit
-                write(byteArrayOf(1, 0, 1, 0, 0x44, 0xAC.toByte(), 0, 0, 0x88.toByte(), 0x58, 1, 0, 2, 0, 16, 0))
-                write("data".toByteArray(StandardCharsets.US_ASCII))
-                writeLeInt(4)
-                write(ByteArray(4))
-            }.toByteArray()
-
-            AudioFormat.OPUS -> {
-                val head = "OpusHead".toByteArray(StandardCharsets.US_ASCII) +
-                    byteArrayOf(1, 2, 0, 0, 0x80.toByte(), 0xBB.toByte(), 0, 0, 0, 0, 0)
-                val tags = "OpusTags".toByteArray(StandardCharsets.US_ASCII) + ByteArray(8)
-                val p0 = buildMinimalOggPage(head, 0x02, 0L, 1, 0)
-                val p1 = buildMinimalOggPage(tags, 0x04, 0L, 1, 1)
-                p0 + p1
-            }
-
-            AudioFormat.M4A -> {
-                val ftyp = wrapBox("ftyp", "M4A ".toByteArray(StandardCharsets.US_ASCII) + ByteArray(4))
-                val stco = wrapBox("stco", ByteArray(12).apply { this[7] = 1 })
-                val stbl = wrapBox("stbl", stco)
-                val minf = wrapBox("minf", stbl)
-                val mdia = wrapBox("mdia", minf)
-                val trak = wrapBox("trak", mdia)
-                val moov = wrapBox("moov", trak)
-                val mdatOffset = ftyp.size + moov.size + 8
-                moov[moov.size - 4] = ((mdatOffset ushr 24) and 0xFF).toByte()
-                moov[moov.size - 3] = ((mdatOffset ushr 16) and 0xFF).toByte()
-                moov[moov.size - 2] = ((mdatOffset ushr 8) and 0xFF).toByte()
-                moov[moov.size - 1] = (mdatOffset and 0xFF).toByte()
-                val mdat = wrapBox("mdat", ByteArray(4))
-                ftyp + moov + mdat
-            }
-        }
-    }
-
-    private fun buildMinimalOggPage(
-        packet: ByteArray,
-        headerType: Int,
-        granule: Long,
-        serial: Int,
-        sequence: Int
-    ): ByteArray {
-        val page = ByteArray(28 + packet.size)
-        System.arraycopy("OggS".toByteArray(StandardCharsets.US_ASCII), 0, page, 0, 4)
-        page[5] = headerType.toByte()
-        for (i in 0 until 8) page[6 + i] = ((granule ushr (i * 8)) and 0xFFL).toByte()
-        for (i in 0 until 4) page[14 + i] = ((serial ushr (i * 8)) and 0xFF).toByte()
-        for (i in 0 until 4) page[18 + i] = ((sequence ushr (i * 8)) and 0xFF).toByte()
-        page[26] = 1
-        page[27] = packet.size.toByte()
-        System.arraycopy(packet, 0, page, 28, packet.size)
-        val crc = FlacVorbisTagger.computeOggCrc32(page)
-        for (i in 0 until 4) page[22 + i] = ((crc ushr (i * 8)) and 0xFF).toByte()
-        return page
-    }
-
-    private fun wrapBox(type: String, payload: ByteArray): ByteArray {
-        val size = 8 + payload.size
-        val out = ByteArrayOutputStream(size)
-        out.write((size ushr 24) and 0xFF)
-        out.write((size ushr 16) and 0xFF)
-        out.write((size ushr 8) and 0xFF)
-        out.write(size and 0xFF)
-        out.write(type.toByteArray(StandardCharsets.ISO_8859_1))
-        out.write(payload)
-        return out.toByteArray()
-    }
-
-    private fun ByteArrayOutputStream.writeLeInt(value: Int) {
-        write(value and 0xFF)
-        write((value ushr 8) and 0xFF)
-        write((value ushr 16) and 0xFF)
-        write((value ushr 24) and 0xFF)
     }
 
     private fun updateTask(taskId: String, newState: InstallState, progressPercent: Int) {
