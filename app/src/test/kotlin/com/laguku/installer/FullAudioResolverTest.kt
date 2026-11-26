@@ -1,0 +1,103 @@
+package com.laguku.installer
+
+import com.laguku.installer.installer.FullAudioResolver
+import com.laguku.installer.lyrics.HttpTextResponse
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Test
+import java.io.IOException
+
+class FullAudioResolverTest {
+
+    @Test
+    fun extractsVideoIdsFromYoutubeMusicAndShortUrls() {
+        assertEquals("dQw4w9WgXcQ", FullAudioResolver.extractVideoId("https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
+        assertEquals("dQw4w9WgXcQ", FullAudioResolver.extractVideoId("https://music.youtube.com/watch?v=dQw4w9WgXcQ&si=abc"))
+        assertEquals("dQw4w9WgXcQ", FullAudioResolver.extractVideoId("https://youtu.be/dQw4w9WgXcQ?t=10"))
+        assertEquals("dQw4w9WgXcQ", FullAudioResolver.extractVideoId("/watch?v=dQw4w9WgXcQ"))
+        assertNull(FullAudioResolver.extractVideoId("https://cdn.example.com/tracks/song.flac"))
+    }
+
+    @Test
+    fun rotatesHealthyPipedInstanceAndPicksHighestBitrateAudio() {
+        val resolver = FullAudioResolver(
+            pipedInstances = listOf("https://dead.piped", "https://healthy.piped"),
+            invidiousInstances = listOf("https://unused.inv"),
+            httpGet = { url ->
+                when {
+                    url.startsWith("https://dead.piped") -> throw IOException("timeout")
+                    url.startsWith("https://healthy.piped/search") -> HttpTextResponse(
+                        200,
+                        """{"items":[{"url":"/watch?v=abcDEF12345","title":"Night Song"}]}"""
+                    )
+                    url == "https://healthy.piped/streams/abcDEF12345" -> HttpTextResponse(
+                        200,
+                        """
+                        {
+                          "title": "Night Song",
+                          "uploader": "Laguku Artist",
+                          "duration": 215,
+                          "audioStreams": [
+                            {"url": "https://cdn.example/low.m4a", "mimeType": "audio/mp4", "bitrate": 48000, "videoOnly": false},
+                            {"url": "https://cdn.example/high.opus", "mimeType": "audio/webm", "bitrate": 160000, "videoOnly": false}
+                          ]
+                        }
+                        """.trimIndent()
+                    )
+                    else -> HttpTextResponse(404, "")
+                }
+            }
+        )
+
+        val resolved = resolver.resolveFullAudioStream("Laguku Artist - Night Song")
+        assertNotNull(resolved)
+        assertEquals("https://cdn.example/high.opus", resolved!!.url)
+        assertEquals(160000, resolved.bitrateBps)
+        assertEquals(215L, resolved.durationSeconds)
+        assertEquals("https://healthy.piped", resolved.sourceInstance)
+    }
+
+    @Test
+    fun fallsOverToInvidiousWhenAllPipedFailAndReturnsNullWhenAllOffline() {
+        val invidiousResolver = FullAudioResolver(
+            pipedInstances = listOf("https://down.piped"),
+            invidiousInstances = listOf("https://broken.inv", "https://good.inv"),
+            httpGet = { url ->
+                when {
+                    url.startsWith("https://down.piped") -> HttpTextResponse(503, "")
+                    url.startsWith("https://broken.inv") -> HttpTextResponse(500, "err")
+                    url == "https://good.inv/api/v1/videos/xyz12345678" -> HttpTextResponse(
+                        200,
+                        """
+                        {
+                          "title": "Full Track",
+                          "author": "Singer",
+                          "lengthSeconds": 240,
+                          "adaptiveFormats": [
+                            {"type": "video/mp4", "url": "https://cdn/vid.mp4", "bitrate": "900000"},
+                            {"type": "audio/mp4; codecs=\"mp4a.40.2\"", "url": "https://cdn/audio128.m4a", "bitrate": "128000"},
+                            {"type": "audio/webm; codecs=\"opus\"", "url": "https://cdn/audio160.opus", "bitrate": "160000"}
+                          ]
+                        }
+                        """.trimIndent()
+                    )
+                    else -> HttpTextResponse(404, "")
+                }
+            }
+        )
+
+        val invResult = invidiousResolver.resolveFullAudioStream("https://music.youtube.com/watch?v=xyz12345678")
+        assertNotNull(invResult)
+        assertEquals("https://cdn/audio160.opus", invResult!!.url)
+        assertEquals(160000, invResult.bitrateBps)
+        assertEquals("audio/webm", invResult.mimeType)
+
+        val offlineResolver = FullAudioResolver(
+            pipedInstances = listOf("https://down.piped"),
+            invidiousInstances = listOf("https://down.inv"),
+            httpGet = { throw IOException("offline") }
+        )
+        assertNull(offlineResolver.resolveFullAudioStream("Any Song"))
+    }
+}
