@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="laguku_ground">#131316</color>
+    <color name="laguku_elevated">#1D1D20</color>
+    <color name="laguku_accent">#5E9EFF</color>
+    <color name="laguku_text_primary">#F5F5F7</color>
+    <color name="laguku_text_secondary">#A1A1AA</color>
+</resources>

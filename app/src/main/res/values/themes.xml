@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.LagukuInstaller" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="android:windowBackground">@color/laguku_ground</item>
+        <item name="colorPrimary">@color/laguku_accent</item>
+    </style>
+</resources>
