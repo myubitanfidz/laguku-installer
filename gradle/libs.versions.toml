@@ -10,6 +10,7 @@ lifecycleRuntimeKtx = "2.8.7"
 coroutines = "1.9.0"
 junit = "4.13.2"
 orgJson = "20240303"
+jump3r = "1.0.5"
 
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
@@ -21,6 +22,7 @@ androidx-lifecycle-runtime-ktx = { group = "androidx.lifecycle", name = "lifecyc
 kotlinx-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-android", version.ref = "coroutines" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 org-json = { group = "org.json", name = "json", version.ref = "orgJson" }
+jump3r = { group = "de.sciss", name = "jump3r", version.ref = "jump3r" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }
