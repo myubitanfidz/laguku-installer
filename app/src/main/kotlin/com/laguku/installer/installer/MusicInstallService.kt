@@ -22,6 +22,7 @@ import com.laguku.installer.lyrics.LyricMetadata
 import com.laguku.installer.lyrics.LyricTranslator
 import com.laguku.installer.lyrics.RomanizerEngine
 import com.laguku.installer.lyrics.ThreeLayerLyricFormatter
+import com.laguku.installer.lyrics.YoutubeSubtitleFetcher
 import com.laguku.installer.model.AudioFormat
 import com.laguku.installer.model.InstallState
 import com.laguku.installer.model.InstallTask
@@ -59,6 +60,8 @@ class MusicInstallService : Service() {
     private val activeJobCount = AtomicInteger(0)
     private val lyricFetcher = LyricFetcher()
     private val lyricTranslator = LyricTranslator()
+    private val youtubeSubtitleFetcher = YoutubeSubtitleFetcher()
+    private val spotifyLinkResolver = SpotifyLinkResolver()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -117,26 +120,33 @@ class MusicInstallService : Service() {
         try {
             updateTask(taskId, InstallState.ResolvingMetadata, 12)
             updateNotification("Mengambil metadata...", 12)
-            val resolved = resolveMetadata(queryOrUrl)
+            val spotifyInfo = if (SpotifyLinkResolver.isSpotifyTrackUrl(queryOrUrl)) {
+                spotifyLinkResolver.resolveTrack(queryOrUrl)
+            } else {
+                null
+            }
+            val effectiveQuery = spotifyInfo?.searchQuery ?: queryOrUrl
+            val resolved = resolveMetadata(effectiveQuery, spotifyInfo)
             _tasks.update { list ->
                 list.map {
                     if (it.id == taskId) it.copy(title = resolved.title, artist = resolved.artist) else it
                 }
             }
 
-            updateTask(taskId, InstallState.FetchingLyrics, 28)
-            updateNotification("Menyusun lirik 3 lapis...", 28)
-            val lyricPackage = buildThreeLayerLyrics(resolved)
-
-            updateTask(taskId, InstallState.Downloading(45), 45)
-            updateNotification("Mengunduh & mengonversi ${format.displayName}...", 45)
-            val coverBytes = fetchAndCropSquareCover(resolved.coverUrl, resolved.title)
-
-            val audioSourceUrl = resolvePlayableAudioUrl(queryOrUrl, resolved)
+            val resolvedStream = resolvePlayableAudioStream(effectiveQuery, resolved)
+            val audioSourceUrl = resolvedStream?.url
                 ?: throw IllegalStateException(
                     "Sumber audio nyata tidak ditemukan untuk \"${resolved.title}\". " +
                         "Tempel tautan audio langsung atau judul lagu yang tersedia."
                 )
+
+            updateTask(taskId, InstallState.FetchingLyrics, 28)
+            updateNotification("Menyusun lirik 3 lapis...", 28)
+            val lyricPackage = buildThreeLayerLyrics(resolved, resolvedStream.subtitleUrl)
+
+            updateTask(taskId, InstallState.Downloading(45), 45)
+            updateNotification("Mengunduh & mengonversi ${format.displayName}...", 45)
+            val coverBytes = fetchAndCropSquareCover(resolved.coverUrl, resolved.title)
 
             val tempAudio = AudioPipelineProcessor.processAudio(
                 sourceUrl = audioSourceUrl,
@@ -177,8 +187,7 @@ class MusicInstallService : Service() {
                 album = resolved.album,
                 ttmlContent = lyricPackage.ttmlText,
                 duplicatePolicy = DuplicatePolicy.REPLACE_OR_UPGRADE,
-                extraTempFiles = tempFiles,
-                taskId = taskId
+                extraTempFiles = tempFiles
             )
 
             updateTask(
@@ -191,7 +200,7 @@ class MusicInstallService : Service() {
             )
             updateNotification("Selesai: ${installed.audioFileName}", 100)
         } catch (t: Throwable) {
-            MediaStoreInstaller.cleanupTempFiles(cacheDir, tempFiles, taskId)
+            MediaStoreInstaller.cleanupTempFiles(cacheDir, tempFiles)
             val msg = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
             updateTask(taskId, InstallState.Failed(msg), 0)
             updateNotification("Gagal: $msg", 0)
@@ -245,8 +254,21 @@ class MusicInstallService : Service() {
         }
     }
 
-    private fun resolveMetadata(queryOrUrl: String): ResolvedTrackMetadata {
-        val guess = parseTrackGuess(queryOrUrl)
+    private fun resolveMetadata(
+        queryOrUrl: String,
+        spotifyInfo: SpotifyTrackInfo? = null
+    ): ResolvedTrackMetadata {
+        val guess = if (spotifyInfo != null) {
+            ResolvedTrackMetadata(
+                title = spotifyInfo.title,
+                artist = spotifyInfo.artist.ifBlank { "Laguku Artist" },
+                album = "Laguku Singles",
+                year = "2026",
+                coverUrl = spotifyInfo.thumbnailUrl
+            )
+        } else {
+            parseTrackGuess(queryOrUrl)
+        }
         val searchTerm = if (guess.artist != "Laguku Artist") {
             "${guess.artist} ${guess.title}"
         } else {
@@ -302,11 +324,24 @@ class MusicInstallService : Service() {
         }.getOrNull()
     }
 
-    private fun buildThreeLayerLyrics(meta: ResolvedTrackMetadata): LyricBundle {
+    private fun buildThreeLayerLyrics(
+        meta: ResolvedTrackMetadata,
+        subtitleUrl: String? = null
+    ): LyricBundle {
         val lrclibResult = runCatching {
             lyricFetcher.fetchByMetadata(meta.title, meta.artist, meta.album)
                 ?: lyricFetcher.search("${meta.artist} ${meta.title}").firstOrNull()
         }.getOrNull()
+
+        val youtubeSubLines = if (
+            lrclibResult?.syncedLyrics.isNullOrBlank() &&
+            lrclibResult?.plainLyrics.isNullOrBlank() &&
+            !subtitleUrl.isNullOrBlank()
+        ) {
+            youtubeSubtitleFetcher.fetchSubtitlesAsLines(subtitleUrl)
+        } else {
+            emptyList()
+        }
 
         val parsedLines: List<LyricLineInput> = when {
             !lrclibResult?.syncedLyrics.isNullOrBlank() -> {
@@ -320,6 +355,7 @@ class MusicInstallService : Service() {
                         LyricLineInput(timestampMs = idx * 3500L, originalText = line)
                     }
             }
+            youtubeSubLines.isNotEmpty() -> youtubeSubLines
             else -> {
                 listOf(
                     LyricLineInput(
@@ -426,10 +462,21 @@ class MusicInstallService : Service() {
         return bmp
     }
 
-    private fun resolvePlayableAudioUrl(queryOrUrl: String, resolved: ResolvedTrackMetadata): String? {
+    private fun resolvePlayableAudioStream(
+        queryOrUrl: String,
+        resolved: ResolvedTrackMetadata
+    ): ResolvedAudioStream? {
         val isHttpUrl = queryOrUrl.startsWith("http://") || queryOrUrl.startsWith("https://")
         if (isHttpUrl && FullAudioResolver.extractVideoId(queryOrUrl) == null) {
-            return queryOrUrl
+            return ResolvedAudioStream(
+                url = queryOrUrl,
+                mimeType = "audio/mp4",
+                bitrateBps = 0,
+                durationSeconds = 0L,
+                title = resolved.title,
+                artist = resolved.artist,
+                sourceInstance = "direct"
+            )
         }
         val customBackend = getSharedPreferences(FullAudioResolver.PREFS_NAME, MODE_PRIVATE)
             .getString(FullAudioResolver.KEY_CUSTOM_BACKEND_URL, null)
@@ -439,7 +486,18 @@ class MusicInstallService : Service() {
             artistHint = resolved.artist,
             titleHint = resolved.title
         )
-        return fullStream?.url ?: resolved.previewAudioUrl
+        if (fullStream != null) return fullStream
+
+        val previewUrl = resolved.previewAudioUrl ?: return null
+        return ResolvedAudioStream(
+            url = previewUrl,
+            mimeType = "audio/mp4",
+            bitrateBps = 256_000,
+            durationSeconds = 30L,
+            title = resolved.title,
+            artist = resolved.artist,
+            sourceInstance = "itunes-preview"
+        )
     }
 
     private fun injectBinaryTags(file: File, format: AudioFormat, tags: AudioTagData) {
