@@ -250,20 +250,31 @@ class MusicInstallService : Service() {
             guess.title
         }
 
+        return queryItunesMetadata(searchTerm, country = null, fallback = guess)
+            ?: queryItunesMetadata(searchTerm, country = "ID", fallback = guess)
+            ?: guess
+    }
+
+    private fun queryItunesMetadata(
+        searchTerm: String,
+        country: String?,
+        fallback: ResolvedTrackMetadata
+    ): ResolvedTrackMetadata? {
         return runCatching {
             val encoded = URLEncoder.encode(searchTerm, StandardCharsets.UTF_8.name())
-            val url = "https://itunes.apple.com/search?term=$encoded&entity=song&limit=1"
+            val countryParam = if (country != null) "&country=$country" else ""
+            val url = "https://itunes.apple.com/search?term=$encoded$countryParam&entity=song&limit=1"
             val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 6_000
-                readTimeout = 6_000
+                connectTimeout = 5_000
+                readTimeout = 5_000
                 setRequestProperty("User-Agent", "LagukuMusicInstaller/1.0")
             }
             try {
-                if (conn.responseCode !in 200..299) return@runCatching guess
+                if (conn.responseCode !in 200..299) return@runCatching null
                 val body = conn.inputStream.bufferedReader().use { it.readText() }
                 val root = JSONObject(body)
                 val results = root.optJSONArray("results")
-                if (results == null || results.length() == 0) return@runCatching guess
+                if (results == null || results.length() == 0) return@runCatching null
                 val item = results.getJSONObject(0)
                 val art100 = item.optString("artworkUrl100", "")
                 val art1000 = if (art100.isNotBlank()) {
@@ -275,9 +286,9 @@ class MusicInstallService : Service() {
                 val year = if (releaseDate.length >= 4) releaseDate.substring(0, 4) else "2026"
                 val previewAudioUrl = item.optString("previewUrl", "").takeIf { it.isNotBlank() }
                 ResolvedTrackMetadata(
-                    title = item.optString("trackName", guess.title).ifBlank { guess.title },
-                    artist = item.optString("artistName", guess.artist).ifBlank { guess.artist },
-                    album = item.optString("collectionName", guess.album).ifBlank { guess.album },
+                    title = item.optString("trackName", fallback.title).ifBlank { fallback.title },
+                    artist = item.optString("artistName", fallback.artist).ifBlank { fallback.artist },
+                    album = item.optString("collectionName", fallback.album).ifBlank { fallback.album },
                     year = year,
                     coverUrl = art1000,
                     previewAudioUrl = previewAudioUrl
@@ -285,7 +296,7 @@ class MusicInstallService : Service() {
             } finally {
                 conn.disconnect()
             }
-        }.getOrDefault(guess)
+        }.getOrNull()
     }
 
     private fun buildThreeLayerLyrics(meta: ResolvedTrackMetadata): LyricBundle {
