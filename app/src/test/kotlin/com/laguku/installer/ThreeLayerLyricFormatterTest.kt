@@ -108,4 +108,47 @@ class ThreeLayerLyricFormatterTest {
             synced
         )
     }
+
+    @Test
+    fun interpolatesProportionalWordTimestampsAndFormatsValidTtml() {
+        val metadata = LyricMetadata(
+            title = "Voice & Echo",
+            artist = "Laguku",
+            album = "Night"
+        )
+        val lines = listOf(
+            LyricLineInput(
+                timestampMs = 10_000L,
+                originalText = "너의 목소리",
+                romanization = "neoui moksori",
+                translationId = "Suaramu"
+            ),
+            LyricLineInput(
+                timestampMs = 15_000L,
+                originalText = "Stay here",
+                translationId = "Tetap di sini"
+            )
+        )
+
+        val lrcWithWords = ThreeLayerLyricFormatter.formatLrc(
+            metadata = metadata,
+            lines = lines,
+            interpolateWordTimestamps = true
+        )
+        // "너의" (2 chars) starts at 00:10.00, "목소리" (3 chars) starts at 10000 + (2/5)*5000 = 00:12.00
+        assertTrue(lrcWithWords.contains("[00:10.00] <00:10.00> 너의 <00:12.00> 목소리"))
+
+        val ttml = ThreeLayerLyricFormatter.formatToTtml(metadata, lines)
+        assertTrue(ttml.startsWith("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"))
+        assertTrue(ttml.contains("<tt xmlns=\"http://www.w3.org/ns/ttml\""))
+        assertTrue(ttml.contains("<ttm:title>Voice &amp; Echo</ttm:title>"))
+        assertTrue(ttml.contains("<p begin=\"00:00:10.000\" end=\"00:00:15.000\" ttm:agent=\"v1\">"))
+        assertTrue(ttml.contains("<span begin=\"00:00:10.000\" end=\"00:00:12.000\">너의</span>"))
+        assertTrue(ttml.contains("<span begin=\"00:00:12.000\" end=\"00:00:15.000\">목소리</span>"))
+        assertTrue(ttml.contains("<span ttm:role=\"x-roman\">neoui moksori</span>"))
+        assertTrue(ttml.contains("<span ttm:role=\"x-translation\" xml:lang=\"id\">Suaramu</span>"))
+        assertTrue(ttml.contains("<p begin=\"00:00:15.000\" end=\"00:00:19.000\" ttm:agent=\"v1\">"))
+        assertFalse(ttml.contains("Stay here</span>\n        <span ttm:role=\"x-roman\">"))
+        assertTrue(ttml.contains("</tt>"))
+    }
 }

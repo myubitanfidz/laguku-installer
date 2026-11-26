@@ -78,6 +78,7 @@ object ThreeLayerLyricFormatter {
     fun formatLrc(
         metadata: LyricMetadata,
         lines: List<LyricLineInput>,
+        interpolateWordTimestamps: Boolean = false,
         romanizer: ((String) -> String?)? = null
     ): String {
         val sb = StringBuilder()
@@ -86,7 +87,7 @@ object ThreeLayerLyricFormatter {
         sb.append("[al:").append(sanitizeHeader(metadata.album)).append("]\n")
         sb.append("[by:").append(sanitizeHeader(metadata.by)).append("]\n")
 
-        val syncedLines = toSyncedLyricLines(lines, romanizer)
+        val syncedLines = toSyncedLyricLines(lines, interpolateWordTimestamps, romanizer)
         if (syncedLines.isNotEmpty()) {
             sb.append('\n')
             for (entry in syncedLines) {
@@ -99,12 +100,17 @@ object ThreeLayerLyricFormatter {
 
     fun toSyncedLyricLines(
         lines: List<LyricLineInput>,
+        interpolateWordTimestamps: Boolean = false,
         romanizer: ((String) -> String?)? = null
     ): List<SyncedLyricLine> {
-        val result = ArrayList<SyncedLyricLine>(lines.size * 3)
-        val sorted = lines.sortedBy { it.timestampMs }
+        val prepared = if (interpolateWordTimestamps) {
+            interpolateWordTokens(lines)
+        } else {
+            lines.sortedBy { it.timestampMs }
+        }
+        val result = ArrayList<SyncedLyricLine>(prepared.size * 3)
 
-        for (line in sorted) {
+        for (line in prepared) {
             val ts = line.timestampMs.coerceAtLeast(0L)
             val layer1Text = buildLayer1Text(line)
             if (layer1Text.isBlank()) continue
@@ -131,6 +137,153 @@ object ThreeLayerLyricFormatter {
             }
         }
         return result
+    }
+
+    /**
+     * Proportionally estimates `<mm:ss.xx>` word timestamps by character length between each line
+     * and the following line when explicit [LyricLineInput.wordTokens] are absent.
+     */
+    fun interpolateWordTokens(
+        lines: List<LyricLineInput>,
+        defaultLastLineDurationMs: Long = 4_000L
+    ): List<LyricLineInput> {
+        val sorted = lines.sortedBy { it.timestampMs }
+        return sorted.mapIndexed { index, line ->
+            if (line.wordTokens.isNotEmpty()) return@mapIndexed line
+            val clean = line.originalText.trim()
+            if (clean.isEmpty()) return@mapIndexed line
+
+            val words = clean.split(Regex("""\s+""")).filter { it.isNotEmpty() }
+            if (words.isEmpty()) return@mapIndexed line
+
+            val startMs = line.timestampMs.coerceAtLeast(0L)
+            val durationMs = if (index < sorted.lastIndex) {
+                (sorted[index + 1].timestampMs.coerceAtLeast(startMs) - startMs)
+                    .coerceIn(500L, 12_000L)
+            } else {
+                defaultLastLineDurationMs.coerceAtLeast(500L)
+            }
+
+            val totalChars = words.sumOf { it.length.coerceAtLeast(1) }.coerceAtLeast(1)
+            var consumedChars = 0
+            val tokens = words.map { word ->
+                val wordTs = startMs + (consumedChars.toLong() * durationMs) / totalChars.toLong()
+                consumedChars += word.length.coerceAtLeast(1)
+                WordToken(wordTs, word)
+            }
+            line.copy(wordTokens = tokens)
+        }
+    }
+
+    /**
+     * Generates W3C TTML XML with word-level `<span>` timings, non-Latin-only romanization
+     * (`ttm:role="x-roman"`), and Indonesian translation (`ttm:role="x-translation"`).
+     */
+    fun formatToTtml(
+        metadata: LyricMetadata,
+        lines: List<LyricLineInput>,
+        romanizer: ((String) -> String?)? = null,
+        defaultLastLineDurationMs: Long = 4_000L
+    ): String {
+        val prepared = interpolateWordTokens(lines, defaultLastLineDurationMs)
+        val sb = StringBuilder()
+        sb.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+        sb.append("<tt xmlns=\"http://www.w3.org/ns/ttml\" ")
+        sb.append("xmlns:ttm=\"http://www.w3.org/ns/ttml#metadata\" ")
+        sb.append("xmlns:itunes=\"http://music.apple.com/lyric-ttml-internal\" ")
+        sb.append("xml:lang=\"und\">\n")
+        sb.append("  <head>\n")
+        sb.append("    <metadata>\n")
+        sb.append("      <ttm:title>").append(escapeXml(metadata.title)).append("</ttm:title>\n")
+        sb.append("      <ttm:agent type=\"person\" xml:id=\"v1\">")
+        sb.append("<ttm:name type=\"full\">").append(escapeXml(metadata.artist)).append("</ttm:name>")
+        sb.append("</ttm:agent>\n")
+        sb.append("      <ttm:desc>").append(escapeXml("${metadata.album} • ${metadata.by}")).append("</ttm:desc>\n")
+        sb.append("    </metadata>\n")
+        sb.append("  </head>\n")
+        sb.append("  <body>\n")
+        sb.append("    <div>\n")
+
+        for (i in prepared.indices) {
+            val line = prepared[i]
+            val lineStartMs = line.timestampMs.coerceAtLeast(0L)
+            val lineEndMs = if (i < prepared.lastIndex) {
+                prepared[i + 1].timestampMs.coerceAtLeast(lineStartMs + 500L)
+            } else {
+                lineStartMs + defaultLastLineDurationMs.coerceAtLeast(500L)
+            }
+            val tokens = line.wordTokens
+            val plainSource = line.originalText.trim().ifEmpty {
+                tokens.joinToString(" ") { it.text }
+            }
+            if (plainSource.isBlank()) continue
+
+            sb.append("      <p begin=\"").append(formatTtmlTime(lineStartMs))
+            sb.append("\" end=\"").append(formatTtmlTime(lineEndMs))
+            sb.append("\" ttm:agent=\"v1\">\n")
+
+            if (tokens.isNotEmpty()) {
+                sb.append("        ")
+                for (w in tokens.indices) {
+                    val token = tokens[w]
+                    val wStart = token.timestampMs.coerceIn(lineStartMs, lineEndMs)
+                    val wEnd = if (w < tokens.lastIndex) {
+                        tokens[w + 1].timestampMs.coerceIn(wStart + 1L, lineEndMs)
+                    } else {
+                        lineEndMs
+                    }
+                    sb.append("<span begin=\"").append(formatTtmlTime(wStart))
+                    sb.append("\" end=\"").append(formatTtmlTime(wEnd)).append("\">")
+                    sb.append(escapeXml(token.text)).append("</span>")
+                    if (w < tokens.lastIndex) sb.append(' ')
+                }
+                sb.append('\n')
+            } else {
+                sb.append("        ").append(escapeXml(plainSource)).append('\n')
+            }
+
+            if (containsNonLatinScript(plainSource)) {
+                val rom = line.romanization?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: romanizer?.invoke(plainSource)?.trim()?.takeIf { it.isNotEmpty() }
+                if (rom != null) {
+                    sb.append("        <span ttm:role=\"x-roman\">")
+                    sb.append(escapeXml(rom)).append("</span>\n")
+                }
+            }
+
+            val trans = line.translationId?.trim()?.takeIf { it.isNotEmpty() }
+            if (trans != null) {
+                sb.append("        <span ttm:role=\"x-translation\" xml:lang=\"id\">")
+                sb.append(escapeXml(trans)).append("</span>\n")
+            }
+
+            sb.append("      </p>\n")
+        }
+
+        sb.append("    </div>\n")
+        sb.append("  </body>\n")
+        sb.append("</tt>")
+        return sb.toString()
+    }
+
+    fun formatTtmlTime(ms: Long): String {
+        val clamped = ms.coerceAtLeast(0L)
+        val millis = (clamped % 1000L).toInt()
+        val totalSeconds = clamped / 1000L
+        val seconds = (totalSeconds % 60L).toInt()
+        val totalMinutes = totalSeconds / 60L
+        val minutes = (totalMinutes % 60L).toInt()
+        val hours = (totalMinutes / 60L).toInt()
+        return String.format(Locale.US, "%02d:%02d:%02d.%03d", hours, minutes, seconds, millis)
+    }
+
+    private fun escapeXml(value: String): String {
+        return value
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace("\"", "&quot;")
+            .replace("'", "&apos;")
     }
 
     private fun buildLayer1Text(line: LyricLineInput): String {
