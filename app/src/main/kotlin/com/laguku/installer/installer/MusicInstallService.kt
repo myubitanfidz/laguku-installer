@@ -59,6 +59,7 @@ class MusicInstallService : Service() {
     private val activeJobCount = AtomicInteger(0)
     private val lyricFetcher = LyricFetcher()
     private val lyricTranslator = LyricTranslator()
+    private val fullAudioResolver = FullAudioResolver()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -394,10 +395,16 @@ class MusicInstallService : Service() {
     }
 
     private fun resolvePlayableAudioUrl(queryOrUrl: String, resolved: ResolvedTrackMetadata): String? {
-        if (queryOrUrl.startsWith("http://") || queryOrUrl.startsWith("https://")) {
+        val isHttpUrl = queryOrUrl.startsWith("http://") || queryOrUrl.startsWith("https://")
+        if (isHttpUrl && FullAudioResolver.extractVideoId(queryOrUrl) == null) {
             return queryOrUrl
         }
-        return resolved.previewAudioUrl
+        val fullStream = fullAudioResolver.resolveFullAudioStream(
+            queryOrUrl = queryOrUrl,
+            artistHint = resolved.artist,
+            titleHint = resolved.title
+        )
+        return fullStream?.url ?: resolved.previewAudioUrl
     }
 
     private fun injectBinaryTags(file: File, format: AudioFormat, tags: AudioTagData) {
