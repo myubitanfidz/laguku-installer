@@ -87,6 +87,9 @@ class LyricFetcher(
         private val WORD_TAG_REGEX = Regex("""<(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?>\s*([^<]+)""")
         private val META_TAG_REGEX = Regex("""^\[[a-zA-Z]+:.*]$""")
 
+        fun parseWebVtt(vttText: String): List<LyricLineInput> =
+            YoutubeSubtitleFetcher.parseWebVtt(vttText)
+
         fun parseRawLrc(rawLrc: String): List<LyricLineInput> {
             val parsed = ArrayList<LyricLineInput>()
             for (rawLine in rawLrc.lines()) {
