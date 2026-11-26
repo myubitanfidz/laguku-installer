@@ -30,19 +30,31 @@ class FullAudioResolver(
     private val pipedInstances: List<String> = DEFAULT_PIPED_INSTANCES,
     private val invidiousInstances: List<String> = DEFAULT_INVIDIOUS_INSTANCES,
     private val customBackendUrl: String? = null,
+    private val innerTubeExtractor: InnerTubeAudioExtractor? = InnerTubeAudioExtractor(),
     private val httpGet: (String) -> HttpTextResponse = ::defaultShortTimeoutGet
 ) {
 
     fun resolveFullAudioStream(
         queryOrUrl: String,
         artistHint: String = "",
-        titleHint: String = ""
+        titleHint: String = "",
+        targetDurationMs: Long? = null,
+        isrc: String? = null
     ): ResolvedAudioStream? {
         val trimmed = queryOrUrl.trim()
         if (trimmed.isEmpty()) return null
 
         val explicitVideoId = extractVideoId(trimmed)
         val searchQuery = buildSearchQuery(trimmed, artistHint, titleHint)
+
+        if (innerTubeExtractor != null) {
+            val innerTubeQuery = if (explicitVideoId != null) trimmed else searchQuery
+            innerTubeExtractor.resolveAudioStream(
+                queryOrUrl = innerTubeQuery,
+                isrc = isrc,
+                targetDurationMs = targetDurationMs
+            )?.let { return it }
+        }
 
         val customBase = customBackendUrl?.trim()?.trimEnd('/')?.takeIf {
             it.startsWith("http://") || it.startsWith("https://")

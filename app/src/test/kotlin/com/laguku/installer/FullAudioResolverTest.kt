@@ -1,10 +1,12 @@
 package com.laguku.installer
 
 import com.laguku.installer.installer.FullAudioResolver
+import com.laguku.installer.installer.InnerTubeAudioExtractor
 import com.laguku.installer.lyrics.HttpTextResponse
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
 
@@ -24,6 +26,7 @@ class FullAudioResolverTest {
         val resolver = FullAudioResolver(
             pipedInstances = listOf("https://dead.piped", "https://healthy.piped"),
             invidiousInstances = listOf("https://unused.inv"),
+            innerTubeExtractor = null,
             httpGet = { url ->
                 when {
                     url.startsWith("https://dead.piped") -> throw IOException("timeout")
@@ -63,6 +66,7 @@ class FullAudioResolverTest {
         val invidiousResolver = FullAudioResolver(
             pipedInstances = listOf("https://down.piped"),
             invidiousInstances = listOf("https://broken.inv", "https://good.inv"),
+            innerTubeExtractor = null,
             httpGet = { url ->
                 when {
                     url.startsWith("https://down.piped") -> HttpTextResponse(503, "")
@@ -96,6 +100,7 @@ class FullAudioResolverTest {
         val offlineResolver = FullAudioResolver(
             pipedInstances = listOf("https://down.piped"),
             invidiousInstances = listOf("https://down.inv"),
+            innerTubeExtractor = null,
             httpGet = { throw IOException("offline") }
         )
         assertNull(offlineResolver.resolveFullAudioStream("Any Song"))
@@ -108,6 +113,7 @@ class FullAudioResolverTest {
             pipedInstances = listOf("https://default.piped"),
             invidiousInstances = listOf("https://default.inv"),
             customBackendUrl = "https://custom.laguku.local/",
+            innerTubeExtractor = null,
             httpGet = { url ->
                 visited.add(url)
                 when (url) {
@@ -152,6 +158,7 @@ class FullAudioResolverTest {
             pipedInstances = listOf("https://unused.piped"),
             invidiousInstances = listOf("https://unused.inv"),
             customBackendUrl = "https://ytdlp.myserver.local",
+            innerTubeExtractor = null,
             httpGet = { url ->
                 when {
                     url.startsWith("https://ytdlp.myserver.local/resolve?q=") -> HttpTextResponse(
@@ -179,6 +186,7 @@ class FullAudioResolverTest {
         val pipedSubResolver = FullAudioResolver(
             pipedInstances = listOf("https://piped.test"),
             invidiousInstances = emptyList(),
+            innerTubeExtractor = null,
             httpGet = { url ->
                 when (url) {
                     "https://piped.test/streams/dQw4w9WgXcQ" -> HttpTextResponse(
@@ -204,5 +212,44 @@ class FullAudioResolverTest {
         val pipedResult = pipedSubResolver.resolveFullAudioStream("https://youtu.be/dQw4w9WgXcQ")
         assertNotNull(pipedResult)
         assertEquals("https://cdn/id.vtt", pipedResult!!.subtitleUrl)
+    }
+
+    @Test
+    fun prioritizesInnerTubeExtractorBeforeCustomBackendAndPiped() {
+        val fallbackCalls = ArrayList<String>()
+        val mockInnerTube = InnerTubeAudioExtractor { url, _, _ ->
+            when {
+                url.contains("/youtubei/v1/player") -> HttpTextResponse(
+                    200,
+                    """
+                    {
+                      "videoDetails": {"title": "Native Song", "author": "Artist", "lengthSeconds": "180"},
+                      "streamingData": {
+                        "adaptiveFormats": [
+                          {"mimeType": "audio/mp4", "bitrate": 130000, "url": "https://googlevideo/native.m4a"}
+                        ]
+                      }
+                    }
+                    """.trimIndent()
+                )
+                else -> HttpTextResponse(404, "")
+            }
+        }
+        val resolver = FullAudioResolver(
+            pipedInstances = listOf("https://piped.test"),
+            invidiousInstances = listOf("https://inv.test"),
+            customBackendUrl = "https://custom.test",
+            innerTubeExtractor = mockInnerTube,
+            httpGet = { url ->
+                fallbackCalls.add(url)
+                HttpTextResponse(500, "")
+            }
+        )
+
+        val stream = resolver.resolveFullAudioStream("https://youtu.be/dQw4w9WgXcQ")
+        assertNotNull(stream)
+        assertEquals("https://googlevideo/native.m4a", stream!!.url)
+        assertTrue(stream.sourceInstance.startsWith("innertube:"))
+        assertEquals(0, fallbackCalls.size)
     }
 }
