@@ -28,6 +28,7 @@ data class ResolvedAudioStream(
 class FullAudioResolver(
     private val pipedInstances: List<String> = DEFAULT_PIPED_INSTANCES,
     private val invidiousInstances: List<String> = DEFAULT_INVIDIOUS_INSTANCES,
+    private val customBackendUrl: String? = null,
     private val httpGet: (String) -> HttpTextResponse = ::defaultShortTimeoutGet
 ) {
 
@@ -42,13 +43,25 @@ class FullAudioResolver(
         val explicitVideoId = extractVideoId(trimmed)
         val searchQuery = buildSearchQuery(trimmed, artistHint, titleHint)
 
+        val customBase = customBackendUrl?.trim()?.trimEnd('/')?.takeIf {
+            it.startsWith("http://") || it.startsWith("https://")
+        }
+        if (customBase != null) {
+            resolveViaPiped(customBase, explicitVideoId, searchQuery)?.let { return it }
+            resolveViaInvidious(customBase, explicitVideoId, searchQuery)?.let { return it }
+        }
+
         for (instance in pipedInstances) {
-            val resolved = resolveViaPiped(instance.trimEnd('/'), explicitVideoId, searchQuery)
+            val base = instance.trimEnd('/')
+            if (base == customBase) continue
+            val resolved = resolveViaPiped(base, explicitVideoId, searchQuery)
             if (resolved != null) return resolved
         }
 
         for (instance in invidiousInstances) {
-            val resolved = resolveViaInvidious(instance.trimEnd('/'), explicitVideoId, searchQuery)
+            val base = instance.trimEnd('/')
+            if (base == customBase) continue
+            val resolved = resolveViaInvidious(base, explicitVideoId, searchQuery)
             if (resolved != null) return resolved
         }
 
@@ -179,6 +192,9 @@ class FullAudioResolver(
     }
 
     companion object {
+        const val PREFS_NAME = "laguku_installer_prefs"
+        const val KEY_CUSTOM_BACKEND_URL = "custom_backend_url"
+
         val DEFAULT_PIPED_INSTANCES = listOf(
             "https://pipedapi.kavin.rocks",
             "https://pipedapi.tokhmi.xyz",
@@ -192,6 +208,20 @@ class FullAudioResolver(
         )
 
         private val VIDEO_ID_REGEX = Regex("""^[A-Za-z0-9_-]{11}$""")
+        private val EMBEDDED_URL_REGEX = Regex("""https?://\S+""")
+
+        /**
+         * Extracts a direct URL or song title query from Android `ACTION_SEND` `EXTRA_TEXT` payloads.
+         */
+        fun extractSharedQuery(sharedText: String?): String? {
+            val trimmed = sharedText?.trim().orEmpty()
+            if (trimmed.isEmpty()) return null
+            val urlMatch = EMBEDDED_URL_REGEX.find(trimmed)?.value
+            if (!urlMatch.isNullOrBlank()) {
+                return urlMatch.trimEnd('.', ',', ')', ']', '"', '\'')
+            }
+            return trimmed
+        }
 
         fun extractVideoId(input: String): String? {
             val trimmed = input.trim()

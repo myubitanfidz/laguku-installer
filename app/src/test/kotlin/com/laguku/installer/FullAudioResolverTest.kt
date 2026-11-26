@@ -100,4 +100,49 @@ class FullAudioResolverTest {
         )
         assertNull(offlineResolver.resolveFullAudioStream("Any Song"))
     }
+
+    @Test
+    fun prioritizesCustomBackendUrlAndExtractsActionSendSharedText() {
+        val visited = ArrayList<String>()
+        val customFirstResolver = FullAudioResolver(
+            pipedInstances = listOf("https://default.piped"),
+            invidiousInstances = listOf("https://default.inv"),
+            customBackendUrl = "https://custom.laguku.local/",
+            httpGet = { url ->
+                visited.add(url)
+                when (url) {
+                    "https://custom.laguku.local/streams/dQw4w9WgXcQ" -> HttpTextResponse(
+                        200,
+                        """
+                        {
+                          "title": "Custom Stream",
+                          "uploader": "Custom Artist",
+                          "duration": 195,
+                          "audioStreams": [
+                            {"url": "https://custom.laguku.local/audio.m4a", "mimeType": "audio/mp4", "bitrate": 256000}
+                          ]
+                        }
+                        """.trimIndent()
+                    )
+                    else -> HttpTextResponse(500, "")
+                }
+            }
+        )
+
+        val res = customFirstResolver.resolveFullAudioStream("https://youtu.be/dQw4w9WgXcQ")
+        assertNotNull(res)
+        assertEquals("https://custom.laguku.local/audio.m4a", res!!.url)
+        assertEquals("https://custom.laguku.local", res.sourceInstance)
+        assertEquals(1, visited.size)
+
+        assertEquals(
+            "https://music.youtube.com/watch?v=dQw4w9WgXcQ",
+            FullAudioResolver.extractSharedQuery("Dengarkan ini di YouTube Music: https://music.youtube.com/watch?v=dQw4w9WgXcQ")
+        )
+        assertEquals(
+            "Nidji - Laskar Pelangi",
+            FullAudioResolver.extractSharedQuery("  Nidji - Laskar Pelangi  ")
+        )
+        assertNull(FullAudioResolver.extractSharedQuery("   "))
+    }
 }
