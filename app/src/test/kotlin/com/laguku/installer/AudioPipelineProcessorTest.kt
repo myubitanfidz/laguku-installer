@@ -1,0 +1,108 @@
+package com.laguku.installer
+
+import com.laguku.installer.installer.AudioPipelineProcessor
+import com.laguku.installer.installer.PcmAudioData
+import com.laguku.installer.model.AudioFormat
+import com.laguku.installer.tagger.AudioTagData
+import com.laguku.installer.tagger.FlacVorbisTagger
+import com.laguku.installer.tagger.Id3v2Tagger
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import kotlin.math.PI
+import kotlin.math.sin
+
+class AudioPipelineProcessorTest {
+
+    private fun createSineWavePcm(
+        sampleRate: Int = 44_100,
+        channels: Int = 2,
+        durationMs: Int = 120
+    ): PcmAudioData {
+        val totalSamples = (sampleRate * durationMs) / 1000
+        val pcm = ByteArray(totalSamples * channels * 2)
+        for (i in 0 until totalSamples) {
+            val value = (sin(2.0 * PI * 440.0 * i / sampleRate) * 16000.0).toInt().toShort()
+            for (ch in 0 until channels) {
+                val idx = (i * channels + ch) * 2
+                pcm[idx] = (value.toInt() and 0xFF).toByte()
+                pcm[idx + 1] = ((value.toInt() ushr 8) and 0xFF).toByte()
+            }
+        }
+        return PcmAudioData(pcm, sampleRate, channels)
+    }
+
+    @Test
+    fun encodesRealPlayableWavFlacAndMp3ThenAcceptsBinaryTaggers() {
+        val tempDir = Files.createTempDirectory("laguku_pipeline_test").toFile()
+        try {
+            val pcm = createSineWavePcm()
+            val tags = AudioTagData(
+                title = "Nada 440Hz",
+                artist = "Laguku Lab",
+                album = "Test Suite",
+                lyrics = "[00:00.00] Tes gelombang asli"
+            )
+
+            // 1. WAV encoding + ID3 chunk tagging
+            val wavFile = File(tempDir, "tone.wav")
+            AudioPipelineProcessor.encodePcmToWav(pcm, wavFile)
+            assertEquals(AudioFormat.WAV, AudioPipelineProcessor.detectContainerFormat(wavFile))
+            assertTrue(wavFile.length() > pcm.pcm16Le.size)
+            Id3v2Tagger.writeWavTags(wavFile, tags)
+            val wavBytes = wavFile.readBytes()
+            assertEquals("RIFF", String(wavBytes, 0, 4, StandardCharsets.US_ASCII))
+            assertTrue(String(wavBytes, StandardCharsets.UTF_8).contains("Tes gelombang asli"))
+
+            // 2. FLAC encoding (real STREAMINFO + verbatim frames + CRC) + Vorbis tagging
+            val flacFile = File(tempDir, "tone.flac")
+            AudioPipelineProcessor.encodePcmToFlac(pcm, flacFile)
+            assertEquals(AudioFormat.FLAC, AudioPipelineProcessor.detectContainerFormat(flacFile))
+            val rawFlac = flacFile.readBytes()
+            assertEquals(0xFF, rawFlac[42].toInt() and 0xFF)
+            assertEquals(0xF8, rawFlac[43].toInt() and 0xFF)
+            FlacVorbisTagger.writeFlacTags(flacFile, tags)
+            val taggedFlac = flacFile.readBytes()
+            assertEquals(AudioFormat.FLAC, AudioPipelineProcessor.detectContainerFormat(flacFile))
+            assertTrue(String(taggedFlac, StandardCharsets.UTF_8).contains("TITLE=Nada 440Hz"))
+
+            // 3. MP3 encoding via pure-Java LAME + ID3v2.4 tagging
+            val mp3File = File(tempDir, "tone.mp3")
+            AudioPipelineProcessor.encodePcmToMp3(pcm, mp3File, bitrateKbps = 320)
+            assertEquals(AudioFormat.MP3, AudioPipelineProcessor.detectContainerFormat(mp3File))
+            assertTrue(mp3File.length() > 1000L)
+            Id3v2Tagger.writeMp3Tags(mp3File, tags)
+            val taggedMp3 = mp3File.readBytes()
+            assertEquals("ID3", String(taggedMp3, 0, 3, StandardCharsets.US_ASCII))
+            assertTrue(String(taggedMp3, StandardCharsets.UTF_8).contains("Tes gelombang asli"))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun resamplesPcmTo48kHzAndDetectsAllFiveContainerHeaders() {
+        val src = createSineWavePcm(sampleRate = 44_100, channels = 2, durationMs = 100)
+        val resampled = AudioPipelineProcessor.resamplePcm16(src, 48_000)
+        assertEquals(48_000, resampled.sampleRate)
+        assertEquals(2, resampled.channelCount)
+        val expectedFrames = (4410L * 48_000L / 44_100L).toInt()
+        assertEquals(expectedFrames * 4, resampled.pcm16Le.size)
+
+        assertEquals(
+            AudioFormat.M4A,
+            AudioPipelineProcessor.detectContainerFormat(
+                byteArrayOf(0, 0, 0, 16, 'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte())
+            )
+        )
+        assertEquals(
+            AudioFormat.OPUS,
+            AudioPipelineProcessor.detectContainerFormat(
+                ("OggS" + "\u0000".repeat(24) + "OpusHead").toByteArray(StandardCharsets.ISO_8859_1)
+            )
+        )
+    }
+}
