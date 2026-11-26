@@ -1,5 +1,6 @@
 package com.laguku.installer.installer
 
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.media.MediaScannerConnection
@@ -11,10 +12,16 @@ import java.io.File
 import java.io.IOException
 import java.nio.charset.StandardCharsets
 
+enum class DuplicatePolicy {
+    REPLACE_OR_UPGRADE,
+    KEEP_BOTH
+}
+
 data class InstalledMediaResult(
     val audioUri: Uri,
     val audioFileName: String,
-    val lrcFileName: String
+    val lrcFileName: String,
+    val ttmlFileName: String? = null
 )
 
 /**
@@ -36,19 +43,28 @@ object MediaStoreInstaller {
         title: String,
         artist: String,
         album: String,
-        extraTempFiles: List<File> = emptyList()
+        ttmlContent: String? = null,
+        duplicatePolicy: DuplicatePolicy = DuplicatePolicy.REPLACE_OR_UPGRADE,
+        extraTempFiles: List<File> = emptyList(),
+        taskId: String? = null
     ): InstalledMediaResult {
         val resolver = context.contentResolver
         val safeBase = sanitizeFileName(baseFileName).ifEmpty { "laguku_track_${System.currentTimeMillis()}" }
         val audioFileName = "$safeBase.${format.extension}"
         val lrcFileName = "$safeBase.lrc"
+        val ttmlFileName = if (!ttmlContent.isNullOrBlank()) "$safeBase.ttml" else null
 
         var insertedAudioUri: Uri? = null
         var insertedLrcUri: Uri? = null
+        var insertedTtmlUri: Uri? = null
 
         try {
             require(tempAudioFile.exists() && tempAudioFile.length() > 0L) {
                 "Temporary audio file is missing or empty: ${tempAudioFile.absolutePath}"
+            }
+
+            if (duplicatePolicy == DuplicatePolicy.REPLACE_OR_UPGRADE) {
+                deleteExistingTrackAndSidecars(context, safeBase)
             }
 
             val audioValues = ContentValues().apply {
@@ -78,30 +94,27 @@ object MediaStoreInstaller {
             resolver.update(audioUri, publishAudio, null, null)
 
             if (lrcContent.isNotBlank()) {
-                val filesCollection = MediaStore.Files.getContentUri("external")
-                val lrcValues = ContentValues().apply {
-                    put(MediaStore.MediaColumns.DISPLAY_NAME, lrcFileName)
-                    put(MediaStore.MediaColumns.MIME_TYPE, "application/lrc")
-                    put(MediaStore.MediaColumns.RELATIVE_PATH, RELATIVE_MUSIC_PATH)
-                    put(MediaStore.MediaColumns.IS_PENDING, 1)
-                }
+                insertedLrcUri = writeSidecarFile(
+                    resolver = resolver,
+                    displayName = lrcFileName,
+                    mimeType = "application/lrc",
+                    content = lrcContent
+                )
+            }
 
-                val lrcUri = resolver.insert(filesCollection, lrcValues)
-                if (lrcUri != null) {
-                    insertedLrcUri = lrcUri
-                    resolver.openOutputStream(lrcUri)?.use { out ->
-                        out.write(lrcContent.toByteArray(StandardCharsets.UTF_8))
-                    }
-                    val publishLrc = ContentValues().apply {
-                        put(MediaStore.MediaColumns.IS_PENDING, 0)
-                    }
-                    resolver.update(lrcUri, publishLrc, null, null)
-                }
+            if (!ttmlContent.isNullOrBlank() && ttmlFileName != null) {
+                insertedTtmlUri = writeSidecarFile(
+                    resolver = resolver,
+                    displayName = ttmlFileName,
+                    mimeType = "application/ttml+xml",
+                    content = ttmlContent
+                )
             }
 
             val scannedPaths = buildList {
                 resolveMediaPath(context, audioUri)?.let { add(it) }
                 insertedLrcUri?.let { resolveMediaPath(context, it)?.let { path -> add(path) } }
+                insertedTtmlUri?.let { resolveMediaPath(context, it)?.let { path -> add(path) } }
                 if (isEmpty()) {
                     val publicDir = File(
                         Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC),
@@ -109,6 +122,7 @@ object MediaStoreInstaller {
                     )
                     add(File(publicDir, audioFileName).absolutePath)
                     add(File(publicDir, lrcFileName).absolutePath)
+                    if (ttmlFileName != null) add(File(publicDir, ttmlFileName).absolutePath)
                 }
             }.toTypedArray()
 
@@ -117,27 +131,113 @@ object MediaStoreInstaller {
             return InstalledMediaResult(
                 audioUri = audioUri,
                 audioFileName = audioFileName,
-                lrcFileName = lrcFileName
+                lrcFileName = lrcFileName,
+                ttmlFileName = ttmlFileName
             )
         } catch (t: Throwable) {
             insertedAudioUri?.let { runCatching { resolver.delete(it, null, null) } }
             insertedLrcUri?.let { runCatching { resolver.delete(it, null, null) } }
+            insertedTtmlUri?.let { runCatching { resolver.delete(it, null, null) } }
             throw t
         } finally {
-            cleanupTempFiles(context.cacheDir, listOf(tempAudioFile) + extraTempFiles)
+            cleanupTempFiles(context.cacheDir, listOf(tempAudioFile) + extraTempFiles, taskId)
         }
     }
 
-    internal fun cleanupTempFiles(cacheDir: File, explicitFiles: List<File>) {
+    private fun writeSidecarFile(
+        resolver: android.content.ContentResolver,
+        displayName: String,
+        mimeType: String,
+        content: String
+    ): Uri? {
+        val filesCollection = MediaStore.Files.getContentUri("external")
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
+            put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+            put(MediaStore.MediaColumns.RELATIVE_PATH, RELATIVE_MUSIC_PATH)
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(filesCollection, values) ?: return null
+        resolver.openOutputStream(uri)?.use { out ->
+            out.write(content.toByteArray(StandardCharsets.UTF_8))
+        }
+        val publish = ContentValues().apply {
+            put(MediaStore.MediaColumns.IS_PENDING, 0)
+        }
+        resolver.update(uri, publish, null, null)
+        return uri
+    }
+
+    /**
+     * Deletes any existing audio track (across all supported extensions) and `.lrc`/`.ttml`
+     * sidecars sharing [safeBase] inside `Music/Laguku/` so upgrades never create `(1)` duplicates.
+     */
+    internal fun deleteExistingTrackAndSidecars(context: Context, safeBase: String) {
+        val resolver = context.contentResolver
+        val audioExts = AudioFormat.entries.map { ".${it.extension}" }.toSet()
+        val targetSidecars = setOf("$safeBase.lrc".lowercase(), "$safeBase.ttml".lowercase())
+
+        runCatching {
+            val audioCollection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+            val projection = arrayOf(
+                MediaStore.Audio.Media._ID,
+                MediaStore.Audio.Media.DISPLAY_NAME
+            )
+            val selection = "${MediaStore.Audio.Media.RELATIVE_PATH} LIKE ?"
+            val args = arrayOf("$RELATIVE_MUSIC_PATH%")
+            resolver.query(audioCollection, projection, selection, args, null)?.use { cursor ->
+                val idCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
+                val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DISPLAY_NAME)
+                while (cursor.moveToNext()) {
+                    val name = cursor.getString(nameCol).orEmpty().lowercase()
+                    val matchesAudio = audioExts.any { ext -> name == "${safeBase.lowercase()}$ext" }
+                    if (matchesAudio) {
+                        val uri = ContentUris.withAppendedId(audioCollection, cursor.getLong(idCol))
+                        resolver.delete(uri, null, null)
+                    }
+                }
+            }
+        }
+
+        runCatching {
+            val filesCollection = MediaStore.Files.getContentUri("external")
+            val projection = arrayOf(
+                MediaStore.MediaColumns._ID,
+                MediaStore.MediaColumns.DISPLAY_NAME
+            )
+            val selection = "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
+            val args = arrayOf("$RELATIVE_MUSIC_PATH%")
+            resolver.query(filesCollection, projection, selection, args, null)?.use { cursor ->
+                val idCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
+                val nameCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
+                while (cursor.moveToNext()) {
+                    val name = cursor.getString(nameCol).orEmpty().lowercase()
+                    if (name in targetSidecars) {
+                        val uri = ContentUris.withAppendedId(filesCollection, cursor.getLong(idCol))
+                        resolver.delete(uri, null, null)
+                    }
+                }
+            }
+        }
+    }
+
+    internal fun cleanupTempFiles(
+        cacheDir: File,
+        explicitFiles: List<File>,
+        taskId: String? = null
+    ) {
         for (file in explicitFiles) {
             runCatching {
                 if (file.exists()) file.delete()
             }
         }
-        runCatching {
-            cacheDir.listFiles()?.forEach { entry ->
-                if (entry.isFile && entry.name.startsWith("laguku_tmp_")) {
-                    entry.delete()
+        if (!taskId.isNullOrBlank()) {
+            runCatching {
+                val prefix = "laguku_tmp_${taskId}"
+                cacheDir.listFiles()?.forEach { entry ->
+                    if (entry.isFile && entry.name.startsWith(prefix)) {
+                        entry.delete()
+                    }
                 }
             }
         }
