@@ -80,6 +80,22 @@ class MusicInstallService : Service() {
             return START_NOT_STICKY
         }
 
+        if (SpotifyLinkResolver.isSpotifyUrl(queryOrUrl)) {
+            promoteForeground("Mengurai tautan Spotify...", 0)
+            activeJobCount.incrementAndGet()
+            serviceScope.launch {
+                try {
+                    handleSpotifyCollectionOrTrack(queryOrUrl, format)
+                } finally {
+                    if (activeJobCount.decrementAndGet() <= 0) {
+                        stopForeground(STOP_FOREGROUND_DETACH)
+                        stopSelf()
+                    }
+                }
+            }
+            return START_NOT_STICKY
+        }
+
         val initialGuess = parseTrackGuess(queryOrUrl)
         val taskId = UUID.randomUUID().toString()
         val newTask = InstallTask(
@@ -110,30 +126,98 @@ class MusicInstallService : Service() {
         return START_NOT_STICKY
     }
 
+    private fun handleSpotifyCollectionOrTrack(spotifyUrl: String, format: AudioFormat) {
+        val prefs = getSharedPreferences(FullAudioResolver.PREFS_NAME, MODE_PRIVATE)
+        val clientId = prefs.getString(SpotifyLinkResolver.KEY_SPOTIFY_CLIENT_ID, null)
+        val clientSecret = prefs.getString(SpotifyLinkResolver.KEY_SPOTIFY_CLIENT_SECRET, null)
+        val tracks = spotifyLinkResolver.resolveTracks(spotifyUrl, clientId, clientSecret)
+
+        if (tracks.isEmpty()) {
+            val failedId = UUID.randomUUID().toString()
+            _tasks.update {
+                listOf(
+                    InstallTask(
+                        id = failedId,
+                        queryOrUrl = spotifyUrl,
+                        title = "Tautan Spotify",
+                        artist = "Spotify",
+                        format = format,
+                        state = InstallState.Failed("Gagal mengurai metadata Spotify: $spotifyUrl"),
+                        progressPercent = 0
+                    )
+                ) + it
+            }
+            return
+        }
+
+        val queuedPairs = tracks.map { item ->
+            val id = UUID.randomUUID().toString()
+            val task = InstallTask(
+                id = id,
+                queryOrUrl = item.canonicalUrl.ifBlank { item.searchQuery },
+                title = item.title,
+                artist = item.artist.ifBlank { "Laguku Artist" },
+                format = format,
+                state = InstallState.Queued,
+                progressPercent = 0
+            )
+            id to item to task
+        }
+
+        _tasks.update { existing ->
+            queuedPairs.map { it.second }.reversed() + existing
+        }
+
+        for ((idAndItem, _) in queuedPairs) {
+            val (taskId, item) = idAndItem
+            runInstallPipeline(
+                taskId = taskId,
+                queryOrUrl = item.searchQuery,
+                format = format,
+                preResolvedSpotify = item
+            )
+        }
+    }
+
     override fun onDestroy() {
         serviceScope.cancel()
         super.onDestroy()
     }
 
-    private fun runInstallPipeline(taskId: String, queryOrUrl: String, format: AudioFormat) {
+    private fun runInstallPipeline(
+        taskId: String,
+        queryOrUrl: String,
+        format: AudioFormat,
+        preResolvedSpotify: SpotifyTrackItem? = null
+    ) {
         val tempFiles = ArrayList<File>()
         try {
             updateTask(taskId, InstallState.ResolvingMetadata, 12)
             updateNotification("Mengambil metadata...", 12)
-            val spotifyInfo = if (SpotifyLinkResolver.isSpotifyTrackUrl(queryOrUrl)) {
-                spotifyLinkResolver.resolveTrack(queryOrUrl)
+            val spotifyItem = preResolvedSpotify ?: if (SpotifyLinkResolver.isSpotifyUrl(queryOrUrl)) {
+                val prefs = getSharedPreferences(FullAudioResolver.PREFS_NAME, MODE_PRIVATE)
+                spotifyLinkResolver.resolveTracks(
+                    url = queryOrUrl,
+                    clientId = prefs.getString(SpotifyLinkResolver.KEY_SPOTIFY_CLIENT_ID, null),
+                    clientSecret = prefs.getString(SpotifyLinkResolver.KEY_SPOTIFY_CLIENT_SECRET, null)
+                ).firstOrNull()
             } else {
                 null
             }
-            val effectiveQuery = spotifyInfo?.searchQuery ?: queryOrUrl
-            val resolved = resolveMetadata(effectiveQuery, spotifyInfo)
+            val effectiveQuery = spotifyItem?.searchQuery ?: queryOrUrl
+            val resolved = resolveMetadata(effectiveQuery, spotifyItem)
             _tasks.update { list ->
                 list.map {
                     if (it.id == taskId) it.copy(title = resolved.title, artist = resolved.artist) else it
                 }
             }
 
-            val resolvedStream = resolvePlayableAudioStream(effectiveQuery, resolved)
+            val resolvedStream = resolvePlayableAudioStream(
+                queryOrUrl = effectiveQuery,
+                resolved = resolved,
+                targetDurationMs = spotifyItem?.durationMs,
+                isrc = spotifyItem?.isrc
+            )
             val audioSourceUrl = resolvedStream?.url
                 ?: throw IllegalStateException(
                     "Sumber audio nyata tidak ditemukan untuk \"${resolved.title}\". " +
@@ -256,15 +340,15 @@ class MusicInstallService : Service() {
 
     private fun resolveMetadata(
         queryOrUrl: String,
-        spotifyInfo: SpotifyTrackInfo? = null
+        spotifyItem: SpotifyTrackItem? = null
     ): ResolvedTrackMetadata {
-        val guess = if (spotifyInfo != null) {
+        val guess = if (spotifyItem != null) {
             ResolvedTrackMetadata(
-                title = spotifyInfo.title,
-                artist = spotifyInfo.artist.ifBlank { "Laguku Artist" },
-                album = "Laguku Singles",
+                title = spotifyItem.title,
+                artist = spotifyItem.artist.ifBlank { "Laguku Artist" },
+                album = spotifyItem.album.ifBlank { "Laguku Singles" },
                 year = "2026",
-                coverUrl = spotifyInfo.thumbnailUrl
+                coverUrl = spotifyItem.coverUrl
             )
         } else {
             parseTrackGuess(queryOrUrl)
@@ -464,7 +548,9 @@ class MusicInstallService : Service() {
 
     private fun resolvePlayableAudioStream(
         queryOrUrl: String,
-        resolved: ResolvedTrackMetadata
+        resolved: ResolvedTrackMetadata,
+        targetDurationMs: Long? = null,
+        isrc: String? = null
     ): ResolvedAudioStream? {
         val isHttpUrl = queryOrUrl.startsWith("http://") || queryOrUrl.startsWith("https://")
         if (isHttpUrl && FullAudioResolver.extractVideoId(queryOrUrl) == null) {
@@ -484,7 +570,9 @@ class MusicInstallService : Service() {
         val fullStream = resolver.resolveFullAudioStream(
             queryOrUrl = queryOrUrl,
             artistHint = resolved.artist,
-            titleHint = resolved.title
+            titleHint = resolved.title,
+            targetDurationMs = targetDurationMs,
+            isrc = isrc
         )
         if (fullStream != null) return fullStream
 
