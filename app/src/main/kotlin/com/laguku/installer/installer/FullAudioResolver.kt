@@ -17,7 +17,8 @@ data class ResolvedAudioStream(
     val durationSeconds: Long,
     val title: String,
     val artist: String,
-    val sourceInstance: String
+    val sourceInstance: String,
+    val subtitleUrl: String? = null
 )
 
 /**
@@ -47,6 +48,7 @@ class FullAudioResolver(
             it.startsWith("http://") || it.startsWith("https://")
         }
         if (customBase != null) {
+            resolveViaCustomYtDlpBackend(customBase, trimmed, searchQuery)?.let { return it }
             resolveViaPiped(customBase, explicitVideoId, searchQuery)?.let { return it }
             resolveViaInvidious(customBase, explicitVideoId, searchQuery)?.let { return it }
         }
@@ -68,6 +70,45 @@ class FullAudioResolver(
         return null
     }
 
+    private fun resolveViaCustomYtDlpBackend(
+        baseUrl: String,
+        rawInput: String,
+        searchQuery: String
+    ): ResolvedAudioStream? {
+        val targetQuery = if (rawInput.startsWith("http://") || rawInput.startsWith("https://")) {
+            rawInput
+        } else {
+            searchQuery
+        }
+        if (targetQuery.isBlank()) return null
+
+        val encoded = URLEncoder.encode(targetQuery, StandardCharsets.UTF_8.name())
+        val endpoints = listOf("$baseUrl/resolve?q=$encoded", "$baseUrl?q=$encoded")
+
+        for (endpoint in endpoints) {
+            val resolved = runCatching {
+                val resp = httpGet(endpoint)
+                if (resp.statusCode !in 200..299 || resp.body.isBlank()) return@runCatching null
+                val json = JSONObject(resp.body)
+                val audioUrl = json.optString("audioUrl", "").trim()
+                if (audioUrl.isEmpty()) return@runCatching null
+                val subtitleUrl = json.optString("subtitleUrl", "").trim().takeIf { it.isNotEmpty() }
+                ResolvedAudioStream(
+                    url = audioUrl,
+                    mimeType = json.optString("mimeType", "audio/mp4").ifBlank { "audio/mp4" },
+                    bitrateBps = json.optInt("bitrate", 256_000),
+                    durationSeconds = json.optLong("duration", 0L),
+                    title = json.optString("title", ""),
+                    artist = json.optString("artist", ""),
+                    sourceInstance = baseUrl,
+                    subtitleUrl = subtitleUrl
+                )
+            }.getOrNull()
+            if (resolved != null) return resolved
+        }
+        return null
+    }
+
     private fun resolveViaPiped(
         baseUrl: String,
         explicitVideoId: String?,
@@ -83,6 +124,7 @@ class FullAudioResolver(
             val title = root.optString("title", "")
             val uploader = root.optString("uploader", "")
             val duration = root.optLong("duration", 0L)
+            val subtitleUrl = pickPreferredSubtitleUrl(baseUrl, root.optJSONArray("subtitles"))
 
             var bestStream: ResolvedAudioStream? = null
             for (i in 0 until audioStreams.length()) {
@@ -101,7 +143,8 @@ class FullAudioResolver(
                         durationSeconds = duration,
                         title = title,
                         artist = uploader,
-                        sourceInstance = baseUrl
+                        sourceInstance = baseUrl,
+                        subtitleUrl = subtitleUrl
                     )
                 }
             }
@@ -142,6 +185,7 @@ class FullAudioResolver(
             val title = root.optString("title", "")
             val author = root.optString("author", "")
             val duration = root.optLong("lengthSeconds", 0L)
+            val subtitleUrl = pickPreferredSubtitleUrl(baseUrl, root.optJSONArray("captions"))
 
             var bestStream: ResolvedAudioStream? = null
             for (i in 0 until adaptiveFormats.length()) {
@@ -161,12 +205,34 @@ class FullAudioResolver(
                         durationSeconds = duration,
                         title = title,
                         artist = author,
-                        sourceInstance = baseUrl
+                        sourceInstance = baseUrl,
+                        subtitleUrl = subtitleUrl
                     )
                 }
             }
             bestStream
         }.getOrNull()
+    }
+
+    private fun pickPreferredSubtitleUrl(baseUrl: String, array: JSONArray?): String? {
+        if (array == null || array.length() == 0) return null
+        var fallbackUrl: String? = null
+        var englishUrl: String? = null
+        for (i in 0 until array.length()) {
+            val item = array.optJSONObject(i) ?: continue
+            val rawUrl = item.optString("url", "").trim()
+            if (rawUrl.isEmpty()) continue
+            val resolvedUrl = if (rawUrl.startsWith("http://") || rawUrl.startsWith("https://")) {
+                rawUrl
+            } else {
+                "$baseUrl${if (rawUrl.startsWith("/")) "" else "/"}$rawUrl"
+            }
+            val lang = item.optString("code", item.optString("languageCode", "")).lowercase()
+            if (lang == "id") return resolvedUrl
+            if (lang.startsWith("en") && englishUrl == null) englishUrl = resolvedUrl
+            if (fallbackUrl == null) fallbackUrl = resolvedUrl
+        }
+        return englishUrl ?: fallbackUrl
     }
 
     private fun searchInvidiousVideoId(baseUrl: String, query: String): String? {

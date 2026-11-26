@@ -133,7 +133,7 @@ class FullAudioResolverTest {
         assertNotNull(res)
         assertEquals("https://custom.laguku.local/audio.m4a", res!!.url)
         assertEquals("https://custom.laguku.local", res.sourceInstance)
-        assertEquals(1, visited.size)
+        assertEquals(emptyList<String>(), visited.filterNot { it.startsWith("https://custom.laguku.local") })
 
         assertEquals(
             "https://music.youtube.com/watch?v=dQw4w9WgXcQ",
@@ -144,5 +144,65 @@ class FullAudioResolverTest {
             FullAudioResolver.extractSharedQuery("  Nidji - Laskar Pelangi  ")
         )
         assertNull(FullAudioResolver.extractSharedQuery("   "))
+    }
+
+    @Test
+    fun parsesPrivateYtDlpJsonBackendAndPipedSubtitlesUrl() {
+        val ytDlpResolver = FullAudioResolver(
+            pipedInstances = listOf("https://unused.piped"),
+            invidiousInstances = listOf("https://unused.inv"),
+            customBackendUrl = "https://ytdlp.myserver.local",
+            httpGet = { url ->
+                when {
+                    url.startsWith("https://ytdlp.myserver.local/resolve?q=") -> HttpTextResponse(
+                        200,
+                        """
+                        {
+                          "audioUrl": "https://ytdlp.myserver.local/media/track.opus",
+                          "title": "Laskar Pelangi",
+                          "artist": "Nidji",
+                          "subtitleUrl": "https://ytdlp.myserver.local/subs/track.vtt"
+                        }
+                        """.trimIndent()
+                    )
+                    else -> HttpTextResponse(404, "")
+                }
+            }
+        )
+
+        val ytDlpStream = ytDlpResolver.resolveFullAudioStream("Nidji - Laskar Pelangi")
+        assertNotNull(ytDlpStream)
+        assertEquals("https://ytdlp.myserver.local/media/track.opus", ytDlpStream!!.url)
+        assertEquals("https://ytdlp.myserver.local/subs/track.vtt", ytDlpStream.subtitleUrl)
+        assertEquals("Nidji", ytDlpStream.artist)
+
+        val pipedSubResolver = FullAudioResolver(
+            pipedInstances = listOf("https://piped.test"),
+            invidiousInstances = emptyList(),
+            httpGet = { url ->
+                when (url) {
+                    "https://piped.test/streams/dQw4w9WgXcQ" -> HttpTextResponse(
+                        200,
+                        """
+                        {
+                          "title": "Song",
+                          "uploader": "Artist",
+                          "duration": 200,
+                          "audioStreams": [{"url": "https://cdn/audio.m4a", "mimeType": "audio/mp4", "bitrate": 128000}],
+                          "subtitles": [
+                            {"code": "ja", "url": "https://cdn/ja.vtt"},
+                            {"code": "id", "url": "https://cdn/id.vtt"}
+                          ]
+                        }
+                        """.trimIndent()
+                    )
+                    else -> HttpTextResponse(404, "")
+                }
+            }
+        )
+
+        val pipedResult = pipedSubResolver.resolveFullAudioStream("https://youtu.be/dQw4w9WgXcQ")
+        assertNotNull(pipedResult)
+        assertEquals("https://cdn/id.vtt", pipedResult!!.subtitleUrl)
     }
 }
