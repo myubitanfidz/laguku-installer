@@ -45,8 +45,7 @@ object MediaStoreInstaller {
         album: String,
         ttmlContent: String? = null,
         duplicatePolicy: DuplicatePolicy = DuplicatePolicy.REPLACE_OR_UPGRADE,
-        extraTempFiles: List<File> = emptyList(),
-        taskId: String? = null
+        extraTempFiles: List<File> = emptyList()
     ): InstalledMediaResult {
         val resolver = context.contentResolver
         val safeBase = sanitizeFileName(baseFileName).ifEmpty { "laguku_track_${System.currentTimeMillis()}" }
@@ -140,7 +139,7 @@ object MediaStoreInstaller {
             insertedTtmlUri?.let { runCatching { resolver.delete(it, null, null) } }
             throw t
         } finally {
-            cleanupTempFiles(context.cacheDir, listOf(tempAudioFile) + extraTempFiles, taskId)
+            cleanupTempFiles(context.cacheDir, listOf(tempAudioFile) + extraTempFiles)
         }
     }
 
@@ -221,23 +220,16 @@ object MediaStoreInstaller {
         }
     }
 
-    internal fun cleanupTempFiles(
-        cacheDir: File,
-        explicitFiles: List<File>,
-        taskId: String? = null
-    ) {
+    internal fun cleanupTempFiles(cacheDir: File, explicitFiles: List<File>) {
         for (file in explicitFiles) {
             runCatching {
                 if (file.exists()) file.delete()
             }
         }
-        if (!taskId.isNullOrBlank()) {
-            runCatching {
-                val prefix = "laguku_tmp_${taskId}"
-                cacheDir.listFiles()?.forEach { entry ->
-                    if (entry.isFile && entry.name.startsWith(prefix)) {
-                        entry.delete()
-                    }
+        runCatching {
+            cacheDir.listFiles()?.forEach { entry ->
+                if (entry.isFile && entry.name.startsWith("laguku_tmp_")) {
+                    entry.delete()
                 }
             }
         }
