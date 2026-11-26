@@ -31,6 +31,7 @@ import com.google.android.material.button.MaterialButton
 import com.google.android.material.snackbar.Snackbar
 import com.laguku.installer.installer.FullAudioResolver
 import com.laguku.installer.installer.MusicInstallService
+import com.laguku.installer.installer.SpotifyLinkResolver
 import com.laguku.installer.model.AudioFormat
 import com.laguku.installer.model.InstallState
 import com.laguku.installer.model.InstallTask
@@ -45,6 +46,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var rootContainer: View
     private lateinit var etSongQuery: EditText
     private lateinit var etCustomBackendUrl: EditText
+    private lateinit var etSpotifyClientId: EditText
+    private lateinit var etSpotifyClientSecret: EditText
     private lateinit var tvFormatProfile: TextView
     private lateinit var queueAdapter: InstallQueueAdapter
 
@@ -62,15 +65,21 @@ class MainActivity : AppCompatActivity() {
         rootContainer = findViewById(R.id.rootContainer)
         etSongQuery = findViewById(R.id.etSongQuery)
         etCustomBackendUrl = findViewById(R.id.etCustomBackendUrl)
+        etSpotifyClientId = findViewById(R.id.etSpotifyClientId)
+        etSpotifyClientSecret = findViewById(R.id.etSpotifyClientSecret)
         tvFormatProfile = findViewById(R.id.tvFormatProfile)
         val chipsContainer = findViewById<LinearLayout>(R.id.formatChipsContainer)
         val btnSaveBackend = findViewById<View>(R.id.btnSaveBackend)
+        val tvSpotifyCredsToggle = findViewById<TextView>(R.id.tvSpotifyCredsToggle)
+        val spotifyCredsContainer = findViewById<View>(R.id.spotifyCredsContainer)
+        val btnSaveSpotifyCreds = findViewById<View>(R.id.btnSaveSpotifyCreds)
         val btnInstall = findViewById<MaterialButton>(R.id.btnInstall)
         val rvQueue = findViewById<RecyclerView>(R.id.rvInstallQueue)
 
         applyEdgeToEdgeInsets()
         setupFormatSelector(chipsContainer)
         setupCustomBackendSettings(btnSaveBackend)
+        setupSpotifyCredentialsSettings(tvSpotifyCredsToggle, spotifyCredsContainer, btnSaveSpotifyCreds)
 
         queueAdapter = InstallQueueAdapter { task, completed ->
             openInLagukuPlayer(completed.audioUri, task.format.mimeType)
@@ -128,6 +137,41 @@ class MainActivity : AppCompatActivity() {
                 "Backend kustom dikosongkan (pakai daftar default)."
             } else {
                 "Backend kustom disimpan: $url"
+            }
+            Snackbar.make(rootContainer, msg, Snackbar.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun setupSpotifyCredentialsSettings(
+        toggle: TextView,
+        container: View,
+        btnSave: View
+    ) {
+        val prefs = getSharedPreferences(FullAudioResolver.PREFS_NAME, MODE_PRIVATE)
+        etSpotifyClientId.setText(prefs.getString(SpotifyLinkResolver.KEY_SPOTIFY_CLIENT_ID, "").orEmpty())
+        etSpotifyClientSecret.setText(prefs.getString(SpotifyLinkResolver.KEY_SPOTIFY_CLIENT_SECRET, "").orEmpty())
+
+        toggle.setOnClickListener {
+            val expanding = container.visibility != View.VISIBLE
+            container.visibility = if (expanding) View.VISIBLE else View.GONE
+            toggle.text = if (expanding) {
+                "Kredensial Spotify Web API (Opsional) ▾"
+            } else {
+                "Kredensial Spotify Web API (Opsional) ▸"
+            }
+        }
+
+        btnSave.setOnClickListener {
+            val cid = etSpotifyClientId.text?.toString()?.trim().orEmpty()
+            val csec = etSpotifyClientSecret.text?.toString()?.trim().orEmpty()
+            prefs.edit()
+                .putString(SpotifyLinkResolver.KEY_SPOTIFY_CLIENT_ID, cid)
+                .putString(SpotifyLinkResolver.KEY_SPOTIFY_CLIENT_SECRET, csec)
+                .apply()
+            val msg = if (cid.isEmpty() || csec.isEmpty()) {
+                "Kredensial Spotify dikosongkan (pakai jalur tanpa API key)."
+            } else {
+                "Kredensial Spotify Web API disimpan."
             }
             Snackbar.make(rootContainer, msg, Snackbar.LENGTH_SHORT).show()
         }
