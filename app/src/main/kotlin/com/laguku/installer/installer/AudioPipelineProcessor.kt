@@ -563,6 +563,7 @@ object AudioPipelineProcessor {
 
     fun encodePcmToOpus(pcm: PcmAudioData, outFile: File) {
         val opusPcm = resamplePcm16(pcm, 48_000)
+        val opusHead = buildOpusHeadCsd(channelCount = opusPcm.channelCount, sampleRate = 48_000)
         val format = MediaFormat.createAudioFormat(
             MediaFormat.MIMETYPE_AUDIO_OPUS,
             48_000,
@@ -576,8 +577,29 @@ object AudioPipelineProcessor {
             mimeType = MediaFormat.MIMETYPE_AUDIO_OPUS,
             encoderFormat = format,
             muxerOutputFormat = MediaMuxer.OutputFormat.MUXER_OUTPUT_OGG,
-            outFile = outFile
+            outFile = outFile,
+            fallbackCsd0 = opusHead
         )
+    }
+
+    /**
+     * Builds a 19-byte RFC 7845 `OpusHead` Codec Specific Data (`csd-0`) header.
+     */
+    fun buildOpusHeadCsd(
+        channelCount: Int,
+        sampleRate: Int = 48_000,
+        preSkip: Int = 312
+    ): ByteArray {
+        val channels = channelCount.coerceIn(1, 255)
+        return ByteBuffer.allocate(19).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put("OpusHead".toByteArray(StandardCharsets.US_ASCII))
+            put(1.toByte()) // version
+            put(channels.toByte())
+            putShort(preSkip.toShort())
+            putInt(sampleRate)
+            putShort(0.toShort()) // output gain
+            put(0.toByte()) // mapping family 0
+        }.array()
     }
 
     private fun encodeWithMediaCodecAndMuxer(
@@ -585,11 +607,13 @@ object AudioPipelineProcessor {
         mimeType: String,
         encoderFormat: MediaFormat,
         muxerOutputFormat: Int,
-        outFile: File
+        outFile: File,
+        fallbackCsd0: ByteArray? = null
     ) {
         val codec = MediaCodec.createEncoderByType(mimeType)
         val muxer = MediaMuxer(outFile.absolutePath, muxerOutputFormat)
         var muxerStarted = false
+        var capturedCodecConfig: ByteArray? = null
         try {
             codec.configure(encoderFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             codec.start()
@@ -628,7 +652,9 @@ object AudioPipelineProcessor {
                 when {
                     outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                         if (!muxerStarted) {
-                            trackIndex = muxer.addTrack(codec.outputFormat)
+                            val outFormat = codec.outputFormat
+                            ensureMuxerCsd0(outFormat, capturedCodecConfig, fallbackCsd0)
+                            trackIndex = muxer.addTrack(outFormat)
                             muxer.start()
                             muxerStarted = true
                         }
@@ -636,7 +662,13 @@ object AudioPipelineProcessor {
                     outIdx >= 0 -> {
                         val outBuf = codec.getOutputBuffer(outIdx)
                         val isConfig = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
-                        if (!isConfig && bufferInfo.size > 0 && outBuf != null && muxerStarted) {
+                        if (isConfig && bufferInfo.size > 0 && outBuf != null) {
+                            outBuf.position(bufferInfo.offset)
+                            outBuf.limit(bufferInfo.offset + bufferInfo.size)
+                            val csd = ByteArray(bufferInfo.size)
+                            outBuf.get(csd)
+                            capturedCodecConfig = csd
+                        } else if (!isConfig && bufferInfo.size > 0 && outBuf != null && muxerStarted) {
                             outBuf.position(bufferInfo.offset)
                             outBuf.limit(bufferInfo.offset + bufferInfo.size)
                             muxer.writeSampleData(trackIndex, outBuf, bufferInfo)
@@ -654,6 +686,23 @@ object AudioPipelineProcessor {
             if (muxerStarted) runCatching { muxer.stop() }
             runCatching { muxer.release() }
         }
+    }
+
+    private fun ensureMuxerCsd0(
+        outFormat: MediaFormat,
+        capturedCodecConfig: ByteArray?,
+        fallbackCsd0: ByteArray?
+    ) {
+        if (fallbackCsd0 == null) return
+        val existing = outFormat.getByteBuffer("csd-0")
+        if (existing != null && existing.remaining() >= fallbackCsd0.size) return
+
+        val csdToUse = if (capturedCodecConfig != null && capturedCodecConfig.size >= fallbackCsd0.size) {
+            capturedCodecConfig
+        } else {
+            fallbackCsd0
+        }
+        outFormat.setByteBuffer("csd-0", ByteBuffer.wrap(csdToUse))
     }
 
     private fun flacSampleRateCode(sampleRate: Int): Int {

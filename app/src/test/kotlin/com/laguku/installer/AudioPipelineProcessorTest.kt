@@ -105,4 +105,25 @@ class AudioPipelineProcessorTest {
             )
         )
     }
+
+    @Test
+    fun buildsValidRfc7845OpusHeadCsdHeader() {
+        val stereoHead = AudioPipelineProcessor.buildOpusHeadCsd(channelCount = 2, sampleRate = 48_000)
+        assertEquals(19, stereoHead.size)
+        assertEquals("OpusHead", String(stereoHead, 0, 8, StandardCharsets.US_ASCII))
+        assertEquals(1, stereoHead[8].toInt() and 0xFF) // version
+        assertEquals(2, stereoHead[9].toInt() and 0xFF) // stereo channels
+        val preSkip = (stereoHead[10].toInt() and 0xFF) or ((stereoHead[11].toInt() and 0xFF) shl 8)
+        assertEquals(312, preSkip)
+        val sampleRate = (stereoHead[12].toInt() and 0xFF) or
+            ((stereoHead[13].toInt() and 0xFF) shl 8) or
+            ((stereoHead[14].toInt() and 0xFF) shl 16) or
+            ((stereoHead[15].toInt() and 0xFF) shl 24)
+        assertEquals(48_000, sampleRate)
+        assertEquals(0, stereoHead[18].toInt() and 0xFF) // mapping family 0
+
+        val monoHead = AudioPipelineProcessor.buildOpusHeadCsd(channelCount = 1, sampleRate = 48_000)
+        assertEquals(19, monoHead.size)
+        assertEquals(1, monoHead[9].toInt() and 0xFF)
+    }
 }
