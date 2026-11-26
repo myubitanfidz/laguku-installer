@@ -1,0 +1,278 @@
+package com.laguku.installer
+
+import android.Manifest
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.view.LayoutInflater
+import android.view.View
+import android.view.ViewGroup
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.recyclerview.widget.DiffUtil
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.ListAdapter
+import androidx.recyclerview.widget.RecyclerView
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.snackbar.Snackbar
+import com.laguku.installer.installer.MusicInstallService
+import com.laguku.installer.model.AudioFormat
+import com.laguku.installer.model.InstallState
+import com.laguku.installer.model.InstallTask
+import com.laguku.installer.ui.LiquidGlassCardView
+import kotlinx.coroutines.launch
+
+class MainActivity : AppCompatActivity() {
+
+    private var selectedFormat: AudioFormat = AudioFormat.FLAC
+    private val formatChipViews = HashMap<AudioFormat, TextView>()
+
+    private lateinit var rootContainer: View
+    private lateinit var etSongQuery: EditText
+    private lateinit var tvFormatProfile: TextView
+    private lateinit var queueAdapter: InstallQueueAdapter
+
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        // ForegroundService runs regardless; notification visibility is optional.
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        setContentView(R.layout.activity_main)
+
+        rootContainer = findViewById(R.id.rootContainer)
+        etSongQuery = findViewById(R.id.etSongQuery)
+        tvFormatProfile = findViewById(R.id.tvFormatProfile)
+        val chipsContainer = findViewById<LinearLayout>(R.id.formatChipsContainer)
+        val btnInstall = findViewById<MaterialButton>(R.id.btnInstall)
+        val rvQueue = findViewById<RecyclerView>(R.id.rvInstallQueue)
+
+        applyEdgeToEdgeInsets()
+        setupFormatSelector(chipsContainer)
+
+        queueAdapter = InstallQueueAdapter { task, completed ->
+            openInLagukuPlayer(completed.audioUri, task.format.mimeType)
+        }
+        rvQueue.layoutManager = LinearLayoutManager(this)
+        rvQueue.adapter = queueAdapter
+
+        btnInstall.setOnClickListener {
+            val query = etSongQuery.text?.toString()?.trim().orEmpty()
+            if (query.isEmpty()) {
+                Snackbar.make(rootContainer, "Masukkan tautan atau judul lagu terlebih dahulu.", Snackbar.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            requestNotificationPermissionIfNeeded()
+            MusicInstallService.enqueue(this, query, selectedFormat)
+            etSongQuery.text?.clear()
+        }
+
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                MusicInstallService.tasks.collect { tasks ->
+                    queueAdapter.submitList(tasks)
+                }
+            }
+        }
+    }
+
+    private fun applyEdgeToEdgeInsets() {
+        val baseHorizontal = (18 * resources.displayMetrics.density).toInt()
+        ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { view, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            view.setPadding(baseHorizontal, bars.top, baseHorizontal, bars.bottom)
+            insets
+        }
+    }
+
+    private fun setupFormatSelector(container: LinearLayout) {
+        val density = resources.displayMetrics.density
+        val padH = (16 * density).toInt()
+        val padV = (11 * density).toInt()
+        val chipSpacingPx = (8 * density).toInt()
+
+        for (format in AudioFormat.entries) {
+            val chip = TextView(this).apply {
+                text = format.displayName
+                textSize = 13f
+                setPadding(padH, padV, padH, padV)
+                minHeight = (44 * density).toInt()
+                gravity = android.view.Gravity.CENTER
+                setTextColor(ContextCompat.getColor(context, R.color.laguku_text_primary))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    marginEnd = chipSpacingPx
+                }
+                setOnClickListener {
+                    selectedFormat = format
+                    refreshFormatSelection()
+                }
+            }
+            formatChipViews[format] = chip
+            container.addView(chip)
+        }
+        refreshFormatSelection()
+    }
+
+    private fun refreshFormatSelection() {
+        for ((format, chip) in formatChipViews) {
+            val isSelected = format == selectedFormat
+            chip.setBackgroundResource(
+                if (isSelected) R.drawable.bg_glass_chip_selected else R.drawable.bg_glass_chip
+            )
+            chip.alpha = if (isSelected) 1f else 0.78f
+        }
+        tvFormatProfile.text = "${selectedFormat.bitrateProfile} • ${selectedFormat.containerSpec}"
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    private fun openInLagukuPlayer(audioUriString: String, mimeType: String) {
+        val audioUri = Uri.parse(audioUriString)
+        val playIntent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(audioUri, mimeType)
+            setPackage(LAGUKU_PLAYER_PACKAGE)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+
+        val canResolve = playIntent.resolveActivity(packageManager) != null
+        if (!canResolve) {
+            showMissingPlayerFallback()
+            return
+        }
+
+        try {
+            startActivity(playIntent)
+        } catch (_: ActivityNotFoundException) {
+            showMissingPlayerFallback()
+        }
+    }
+
+    private fun showMissingPlayerFallback() {
+        val msg = "Aplikasi Laguku ($LAGUKU_PLAYER_PACKAGE) belum terpasang. Berkas audio & .lrc sudah tersimpan di Music/Laguku/."
+        Snackbar.make(rootContainer, msg, Snackbar.LENGTH_LONG).show()
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+    }
+
+    private class InstallQueueAdapter(
+        private val onPlayClick: (InstallTask, InstallState.Completed) -> Unit
+    ) : ListAdapter<InstallTask, InstallQueueAdapter.TaskViewHolder>(DIFF) {
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): TaskViewHolder {
+            val view = LayoutInflater.from(parent.context)
+                .inflate(R.layout.item_install_task, parent, false)
+            return TaskViewHolder(view, onPlayClick)
+        }
+
+        override fun onBindViewHolder(holder: TaskViewHolder, position: Int) {
+            holder.bind(getItem(position))
+        }
+
+        class TaskViewHolder(
+            itemView: View,
+            private val onPlayClick: (InstallTask, InstallState.Completed) -> Unit
+        ) : RecyclerView.ViewHolder(itemView) {
+            private val card = itemView.findViewById<LiquidGlassCardView>(R.id.taskCardView)
+            private val tvTitle = itemView.findViewById<TextView>(R.id.tvTaskTitle)
+            private val tvArtist = itemView.findViewById<TextView>(R.id.tvTaskArtist)
+            private val tvBadge = itemView.findViewById<TextView>(R.id.tvTaskFormatBadge)
+            private val progressFill = itemView.findViewById<View>(R.id.viewProgressFill)
+            private val tvStatus = itemView.findViewById<TextView>(R.id.tvTaskStatus)
+            private val tvPercent = itemView.findViewById<TextView>(R.id.tvTaskPercent)
+            private val btnPlay = itemView.findViewById<MaterialButton>(R.id.btnPlayInLaguku)
+
+            init {
+                card.attachProgressFillView(progressFill)
+            }
+
+            fun bind(task: InstallTask) {
+                tvTitle.text = task.title
+                tvArtist.text = task.artist
+                tvBadge.text = task.format.extension.uppercase()
+
+                val pct = task.progressPercent.coerceIn(0, 100)
+                tvPercent.text = "$pct%"
+                card.setProgressFraction(pct / 100f)
+
+                when (val state = task.state) {
+                    is InstallState.Queued -> {
+                        tvStatus.text = "Dalam antrean"
+                        btnPlay.visibility = View.GONE
+                    }
+                    is InstallState.ResolvingMetadata -> {
+                        tvStatus.text = "Mengambil metadata lagu..."
+                        btnPlay.visibility = View.GONE
+                    }
+                    is InstallState.FetchingLyrics -> {
+                        tvStatus.text = "Menyusun lirik 3 lapis (LRCLIB)..."
+                        btnPlay.visibility = View.GONE
+                    }
+                    is InstallState.Downloading -> {
+                        tvStatus.text = "Menyiapkan audio ${task.format.displayName}..."
+                        btnPlay.visibility = View.GONE
+                    }
+                    is InstallState.Tagging -> {
+                        tvStatus.text = "Menanamkan tag & sampul 1:1..."
+                        btnPlay.visibility = View.GONE
+                    }
+                    is InstallState.Installing -> {
+                        tvStatus.text = "Menulis ke Music/Laguku/..."
+                        btnPlay.visibility = View.GONE
+                    }
+                    is InstallState.Completed -> {
+                        tvStatus.text = "Terpasang (${state.lrcFileName})"
+                        btnPlay.visibility = View.VISIBLE
+                        btnPlay.setOnClickListener { onPlayClick(task, state) }
+                    }
+                    is InstallState.Failed -> {
+                        tvStatus.text = "Gagal: ${state.reason}"
+                        btnPlay.visibility = View.GONE
+                    }
+                }
+            }
+        }
+
+        companion object {
+            private val DIFF = object : DiffUtil.ItemCallback<InstallTask>() {
+                override fun areItemsTheSame(oldItem: InstallTask, newItem: InstallTask): Boolean =
+                    oldItem.id == newItem.id
+
+                override fun areContentsTheSame(oldItem: InstallTask, newItem: InstallTask): Boolean =
+                    oldItem == newItem
+            }
+        }
+    }
+
+    companion object {
+        const val LAGUKU_PLAYER_PACKAGE = "com.laguku.player"
+    }
+}
