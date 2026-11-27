@@ -18,5 +18,6 @@ data class InstallTask(
     val artist: String,
     val format: AudioFormat,
     val state: InstallState = InstallState.Queued,
-    val progressPercent: Int = 0
+    val progressPercent: Int = 0,
+    val dominantColor: Int? = null
 )

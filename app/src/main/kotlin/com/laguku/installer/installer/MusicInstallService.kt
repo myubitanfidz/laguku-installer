@@ -12,8 +12,11 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.media.MediaMetadataRetriever
+import android.net.Uri
 import android.os.Build
 import android.os.IBinder
+import android.provider.OpenableColumns
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.laguku.installer.lyrics.LyricFetcher
@@ -71,6 +74,37 @@ class MusicInstallService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val retagUriString = intent?.getStringExtra(EXTRA_RETAG_URI)?.trim().orEmpty()
+        if (retagUriString.isNotEmpty()) {
+            val retagUri = Uri.parse(retagUriString)
+            val displayName = resolveDocumentDisplayName(retagUri) ?: "Audio Lokal"
+            val guess = parseTrackGuess(displayName.substringBeforeLast('.'))
+            val taskId = UUID.randomUUID().toString()
+            val newTask = InstallTask(
+                id = taskId,
+                queryOrUrl = retagUriString,
+                title = guess.title,
+                artist = guess.artist,
+                format = AudioFormat.M4A,
+                state = InstallState.Queued,
+                progressPercent = 0
+            )
+            _tasks.update { listOf(newTask) + it }
+            promoteForeground("Re-tag ${guess.title}...", 0)
+            activeJobCount.incrementAndGet()
+            serviceScope.launch {
+                try {
+                    runLocalRetagPipeline(taskId, retagUri, displayName)
+                } finally {
+                    if (activeJobCount.decrementAndGet() <= 0) {
+                        stopForeground(STOP_FOREGROUND_DETACH)
+                        stopSelf()
+                    }
+                }
+            }
+            return START_NOT_STICKY
+        }
+
         val queryOrUrl = intent?.getStringExtra(EXTRA_QUERY_OR_URL)?.trim().orEmpty()
         val formatName = intent?.getStringExtra(EXTRA_FORMAT) ?: AudioFormat.FLAC.name
         val format = runCatching { AudioFormat.valueOf(formatName) }.getOrDefault(AudioFormat.FLAC)
@@ -230,9 +264,12 @@ class MusicInstallService : Service() {
 
             updateTask(taskId, InstallState.Downloading(45), 45)
             updateNotification("Mengunduh & mengonversi ${format.displayName}...", 45)
-            val coverBytes = fetchAndCropSquareCover(resolved.coverUrl, resolved.title)
+            val coverResult = fetchAndCropSquareCover(resolved.coverUrl, resolved.title)
+            _tasks.update { list ->
+                list.map { if (it.id == taskId) it.copy(dominantColor = coverResult.dominantColor) else it }
+            }
 
-            val tempAudio = AudioPipelineProcessor.processAudio(
+            val audioResult = AudioPipelineProcessor.processAudioWithAnalysis(
                 sourceUrl = audioSourceUrl,
                 targetFormat = format,
                 workDir = cacheDir,
@@ -241,6 +278,7 @@ class MusicInstallService : Service() {
                 val mapped = 45 + (pct * 30 / 100)
                 updateTask(taskId, InstallState.Downloading(mapped), mapped)
             }
+            val tempAudio = audioResult.file
             tempFiles.add(tempAudio)
 
             updateTask(taskId, InstallState.Tagging, 80)
@@ -252,8 +290,10 @@ class MusicInstallService : Service() {
                 date = resolved.year,
                 lyrics = lyricPackage.lrcText,
                 syncedLyrics = lyricPackage.syncedLines,
-                coverArtBytes = coverBytes,
-                coverArtMimeType = "image/jpeg"
+                coverArtBytes = coverResult.jpegBytes,
+                coverArtMimeType = "image/jpeg",
+                replayGainTrackGain = audioResult.replayGain?.trackGainDb.orEmpty(),
+                replayGainTrackPeak = audioResult.replayGain?.trackPeak.orEmpty()
             )
             injectBinaryTags(tempAudio, format, tagData)
 
@@ -271,7 +311,8 @@ class MusicInstallService : Service() {
                 album = resolved.album,
                 ttmlContent = lyricPackage.ttmlText,
                 duplicatePolicy = DuplicatePolicy.REPLACE_OR_UPGRADE,
-                extraTempFiles = tempFiles
+                extraTempFiles = tempFiles,
+                taskId = taskId
             )
 
             updateTask(
@@ -284,10 +325,158 @@ class MusicInstallService : Service() {
             )
             updateNotification("Selesai: ${installed.audioFileName}", 100)
         } catch (t: Throwable) {
-            MediaStoreInstaller.cleanupTempFiles(cacheDir, tempFiles)
+            MediaStoreInstaller.cleanupTempFiles(cacheDir, tempFiles, taskId)
             val msg = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
             updateTask(taskId, InstallState.Failed(msg), 0)
             updateNotification("Gagal: $msg", 0)
+        }
+    }
+
+    private data class CoverArtworkResult(
+        val jpegBytes: ByteArray,
+        val dominantColor: Int
+    )
+
+    private fun runLocalRetagPipeline(
+        taskId: String,
+        sourceUri: Uri,
+        displayName: String
+    ) {
+        val tempFiles = ArrayList<File>()
+        try {
+            updateTask(taskId, InstallState.ResolvingMetadata, 12)
+            updateNotification("Membaca berkas audio lokal...", 12)
+
+            val rawCopy = File(cacheDir, "laguku_tmp_${taskId}_local_src")
+            tempFiles.add(rawCopy)
+            contentResolver.openInputStream(sourceUri)?.use { input ->
+                rawCopy.outputStream().use { out -> input.copyTo(out) }
+            } ?: throw IllegalStateException("Tidak dapat membuka berkas audio lokal.")
+
+            val format = AudioPipelineProcessor.detectContainerFormat(rawCopy)
+                ?: detectFormatFromNameOrMime(displayName, contentResolver.getType(sourceUri))
+                ?: throw IllegalArgumentException("Format audio lokal tidak didukung: $displayName")
+
+            val retriever = MediaMetadataRetriever()
+            var embeddedTitle = ""
+            var embeddedArtist = ""
+            try {
+                retriever.setDataSource(rawCopy.absolutePath)
+                embeddedTitle = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE).orEmpty().trim()
+                embeddedArtist = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST).orEmpty().trim()
+            } catch (_: Throwable) {
+            } finally {
+                runCatching { retriever.release() }
+            }
+
+            val seedQuery = when {
+                embeddedArtist.isNotEmpty() && embeddedTitle.isNotEmpty() -> "$embeddedArtist - $embeddedTitle"
+                embeddedTitle.isNotEmpty() -> embeddedTitle
+                else -> displayName.substringBeforeLast('.')
+            }
+            val resolved = resolveMetadata(seedQuery)
+            _tasks.update { list ->
+                list.map {
+                    if (it.id == taskId) {
+                        it.copy(title = resolved.title, artist = resolved.artist, format = format)
+                    } else {
+                        it
+                    }
+                }
+            }
+
+            updateTask(taskId, InstallState.FetchingLyrics, 35)
+            updateNotification("Menyusun lirik 3 lapis & sampul 1:1...", 35)
+            val lyricPackage = buildThreeLayerLyrics(resolved, null)
+            val coverResult = fetchAndCropSquareCover(resolved.coverUrl, resolved.title)
+            _tasks.update { list ->
+                list.map { if (it.id == taskId) it.copy(dominantColor = coverResult.dominantColor) else it }
+            }
+
+            updateTask(taskId, InstallState.Downloading(62), 62)
+            updateNotification("Menganalisis ReplayGain & menanamkan tag...", 62)
+            val replayGain = runCatching {
+                val pcm = AudioPipelineProcessor.decodeToPcm16(rawCopy)
+                AudioPipelineProcessor.calculateReplayGain(pcm)
+            }.getOrNull()
+
+            val workingFile = File(cacheDir, "laguku_tmp_${taskId}_retagged.${format.extension}")
+            tempFiles.add(workingFile)
+            rawCopy.copyTo(workingFile, overwrite = true)
+
+            updateTask(taskId, InstallState.Tagging, 80)
+            val tagData = AudioTagData(
+                title = resolved.title,
+                artist = resolved.artist,
+                album = resolved.album,
+                date = resolved.year,
+                lyrics = lyricPackage.lrcText,
+                syncedLyrics = lyricPackage.syncedLines,
+                coverArtBytes = coverResult.jpegBytes,
+                coverArtMimeType = "image/jpeg",
+                replayGainTrackGain = replayGain?.trackGainDb.orEmpty(),
+                replayGainTrackPeak = replayGain?.trackPeak.orEmpty()
+            )
+            injectBinaryTags(workingFile, format, tagData)
+
+            updateTask(taskId, InstallState.Installing, 92)
+            updateNotification("Memasang ke Music/Laguku/...", 92)
+            val baseName = "${resolved.artist} - ${resolved.title}"
+            val installed = MediaStoreInstaller.install(
+                context = applicationContext,
+                tempAudioFile = workingFile,
+                baseFileName = baseName,
+                format = format,
+                lrcContent = lyricPackage.lrcText,
+                title = resolved.title,
+                artist = resolved.artist,
+                album = resolved.album,
+                ttmlContent = lyricPackage.ttmlText,
+                duplicatePolicy = DuplicatePolicy.REPLACE_OR_UPGRADE,
+                extraTempFiles = tempFiles,
+                taskId = taskId
+            )
+
+            updateTask(
+                taskId,
+                InstallState.Completed(
+                    audioUri = installed.audioUri.toString(),
+                    lrcFileName = installed.lrcFileName
+                ),
+                100
+            )
+            updateNotification("Re-tag selesai: ${installed.audioFileName}", 100)
+        } catch (t: Throwable) {
+            MediaStoreInstaller.cleanupTempFiles(cacheDir, tempFiles, taskId)
+            val msg = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+            updateTask(taskId, InstallState.Failed(msg), 0)
+            updateNotification("Gagal re-tag: $msg", 0)
+        }
+    }
+
+    private fun resolveDocumentDisplayName(uri: Uri): String? {
+        return runCatching {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) cursor.getString(idx) else null
+                } else {
+                    null
+                }
+            }
+        }.getOrNull() ?: uri.lastPathSegment
+    }
+
+    private fun detectFormatFromNameOrMime(fileName: String, mimeType: String?): AudioFormat? {
+        val ext = fileName.substringAfterLast('.', "").lowercase()
+        val mime = mimeType?.lowercase().orEmpty()
+        return when {
+            ext == "flac" || mime.contains("flac") -> AudioFormat.FLAC
+            ext == "mp3" || mime.contains("mpeg") -> AudioFormat.MP3
+            ext == "m4a" || ext == "mp4" || mime.contains("mp4") || mime.contains("aac") -> AudioFormat.M4A
+            ext == "opus" || ext == "ogg" || mime.contains("opus") || mime.contains("ogg") -> AudioFormat.OPUS
+            ext == "wav" || mime.contains("wav") -> AudioFormat.WAV
+            else -> null
         }
     }
 
@@ -369,43 +558,15 @@ class MusicInstallService : Service() {
         country: String?,
         fallback: ResolvedTrackMetadata
     ): ResolvedTrackMetadata? {
-        return runCatching {
-            val encoded = URLEncoder.encode(searchTerm, StandardCharsets.UTF_8.name())
-            val countryParam = if (country != null) "&country=$country" else ""
-            val url = "https://itunes.apple.com/search?term=$encoded$countryParam&entity=song&limit=1"
-            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 5_000
-                readTimeout = 5_000
-                setRequestProperty("User-Agent", "LagukuMusicInstaller/1.0")
-            }
-            try {
-                if (conn.responseCode !in 200..299) return@runCatching null
-                val body = conn.inputStream.bufferedReader().use { it.readText() }
-                val root = JSONObject(body)
-                val results = root.optJSONArray("results")
-                if (results == null || results.length() == 0) return@runCatching null
-                val item = results.getJSONObject(0)
-                val rawArtUrl = item.optString("artworkUrl100", "")
-                val art1000 = if (rawArtUrl.isNotBlank()) {
-                    upgradeArtworkUrlToHighRes(rawArtUrl)
-                } else {
-                    null
-                }
-                val releaseDate = item.optString("releaseDate", "")
-                val year = if (releaseDate.length >= 4) releaseDate.substring(0, 4) else "2026"
-                val previewAudioUrl = item.optString("previewUrl", "").takeIf { it.isNotBlank() }
-                ResolvedTrackMetadata(
-                    title = item.optString("trackName", fallback.title).ifBlank { fallback.title },
-                    artist = item.optString("artistName", fallback.artist).ifBlank { fallback.artist },
-                    album = item.optString("collectionName", fallback.album).ifBlank { fallback.album },
-                    year = year,
-                    coverUrl = art1000,
-                    previewAudioUrl = previewAudioUrl
-                )
-            } finally {
-                conn.disconnect()
-            }
-        }.getOrNull()
+        val candidate = queryItunesCandidates(searchTerm, country, limit = 1).firstOrNull() ?: return null
+        return ResolvedTrackMetadata(
+            title = candidate.title.ifBlank { fallback.title },
+            artist = candidate.artist.ifBlank { fallback.artist },
+            album = candidate.album.ifBlank { fallback.album },
+            year = candidate.year.ifBlank { fallback.year },
+            coverUrl = candidate.coverUrl ?: fallback.coverUrl,
+            previewAudioUrl = candidate.previewAudioUrl ?: fallback.previewAudioUrl
+        )
     }
 
     private fun buildThreeLayerLyrics(
@@ -479,10 +640,10 @@ class MusicInstallService : Service() {
     }
 
     internal fun upgradeArtworkUrlToHighRes(url: String): String {
-        return url.replace(Regex("""\d+x\d+bb"""), "1000x1000bb")
+        return companionUpgradeArtworkUrl(url)
     }
 
-    private fun fetchAndCropSquareCover(coverUrl: String?, title: String): ByteArray {
+    private fun fetchAndCropSquareCover(coverUrl: String?, title: String): CoverArtworkResult {
         val downloadedBitmap = if (!coverUrl.isNullOrBlank()) {
             runCatching {
                 val conn = (URL(coverUrl).openConnection() as HttpURLConnection).apply {
@@ -520,10 +681,49 @@ class MusicInstallService : Service() {
             generateFallbackSquareArtwork(title)
         }
 
-        return ByteArrayOutputStream().use { out ->
+        val dominantColor = extractDominantColor(squareBitmap)
+        val jpegBytes = ByteArrayOutputStream().use { out ->
             squareBitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
             squareBitmap.recycle()
             out.toByteArray()
+        }
+        return CoverArtworkResult(jpegBytes = jpegBytes, dominantColor = dominantColor)
+    }
+
+    private fun extractDominantColor(bitmap: Bitmap): Int {
+        val scaled = Bitmap.createScaledBitmap(bitmap, 16, 16, true)
+        var sumR = 0L
+        var sumG = 0L
+        var sumB = 0L
+        var count = 0L
+        var fallbackR = 0L
+        var fallbackG = 0L
+        var fallbackB = 0L
+        var total = 0L
+        try {
+            for (y in 0 until scaled.height) {
+                for (x in 0 until scaled.width) {
+                    val px = scaled.getPixel(x, y)
+                    val r = Color.red(px)
+                    val g = Color.green(px)
+                    val b = Color.blue(px)
+                    fallbackR += r; fallbackG += g; fallbackB += b; total++
+                    val maxC = maxOf(r, g, b)
+                    val minC = minOf(r, g, b)
+                    if (maxC > 45 && (maxC - minC) > 18) {
+                        sumR += r; sumG += g; sumB += b; count++
+                    }
+                }
+            }
+        } finally {
+            if (scaled !== bitmap) scaled.recycle()
+        }
+        return if (count > 0) {
+            Color.rgb((sumR / count).toInt(), (sumG / count).toInt(), (sumB / count).toInt())
+        } else if (total > 0) {
+            Color.rgb((fallbackR / total).toInt(), (fallbackG / total).toInt(), (fallbackB / total).toInt())
+        } else {
+            Color.rgb(94, 158, 255)
         }
     }
 
@@ -654,9 +854,19 @@ class MusicInstallService : Service() {
         private const val NOTIFICATION_ID = 1001
         private const val EXTRA_QUERY_OR_URL = "extra_query_or_url"
         private const val EXTRA_FORMAT = "extra_format"
+        private const val EXTRA_RETAG_URI = "extra_retag_uri"
 
         private val _tasks = MutableStateFlow<List<InstallTask>>(emptyList())
         val tasks: StateFlow<List<InstallTask>> = _tasks.asStateFlow()
+
+        data class SearchCandidate(
+            val title: String,
+            val artist: String,
+            val album: String,
+            val year: String,
+            val coverUrl: String?,
+            val previewAudioUrl: String?
+        )
 
         fun enqueue(context: Context, queryOrUrl: String, format: AudioFormat) {
             val intent = Intent(context, MusicInstallService::class.java).apply {
@@ -664,6 +874,68 @@ class MusicInstallService : Service() {
                 putExtra(EXTRA_FORMAT, format.name)
             }
             ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun enqueueLocalRetag(context: Context, documentUri: Uri) {
+            val intent = Intent(context, MusicInstallService::class.java).apply {
+                putExtra(EXTRA_RETAG_URI, documentUri.toString())
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun searchCandidates(query: String): List<SearchCandidate> {
+            val clean = query.trim()
+            if (clean.isEmpty()) return emptyList()
+            val primary = queryItunesCandidates(clean, country = null, limit = 5)
+            return primary.ifEmpty { queryItunesCandidates(clean, country = "ID", limit = 5) }
+        }
+
+        internal fun companionUpgradeArtworkUrl(url: String): String {
+            return url.replace(Regex("""\d+x\d+bb"""), "1000x1000bb")
+        }
+
+        private fun queryItunesCandidates(
+            searchTerm: String,
+            country: String?,
+            limit: Int
+        ): List<SearchCandidate> {
+            return runCatching {
+                val encoded = URLEncoder.encode(searchTerm, StandardCharsets.UTF_8.name())
+                val countryParam = if (country != null) "&country=$country" else ""
+                val url = "https://itunes.apple.com/search?term=$encoded$countryParam&entity=song&limit=$limit"
+                val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 5_000
+                    readTimeout = 5_000
+                    setRequestProperty("User-Agent", "LagukuMusicInstaller/1.0")
+                }
+                try {
+                    if (conn.responseCode !in 200..299) return@runCatching emptyList()
+                    val body = conn.inputStream.bufferedReader().use { it.readText() }
+                    val root = JSONObject(body)
+                    val results = root.optJSONArray("results") ?: return@runCatching emptyList()
+                    val out = ArrayList<SearchCandidate>(results.length())
+                    for (i in 0 until results.length()) {
+                        val item = results.optJSONObject(i) ?: continue
+                        val rawArtUrl = item.optString("artworkUrl100", "")
+                        val art1000 = if (rawArtUrl.isNotBlank()) companionUpgradeArtworkUrl(rawArtUrl) else null
+                        val releaseDate = item.optString("releaseDate", "")
+                        val year = if (releaseDate.length >= 4) releaseDate.substring(0, 4) else "2026"
+                        out.add(
+                            SearchCandidate(
+                                title = item.optString("trackName", "").trim(),
+                                artist = item.optString("artistName", "").trim(),
+                                album = item.optString("collectionName", "").trim(),
+                                year = year,
+                                coverUrl = art1000,
+                                previewAudioUrl = item.optString("previewUrl", "").takeIf { it.isNotBlank() }
+                            )
+                        )
+                    }
+                    out
+                } finally {
+                    conn.disconnect()
+                }
+            }.getOrDefault(emptyList())
         }
     }
 }

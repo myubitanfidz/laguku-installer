@@ -3,6 +3,7 @@ package com.laguku.installer.installer
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Environment
@@ -32,6 +33,13 @@ data class InstalledMediaResult(
 object MediaStoreInstaller {
 
     const val RELATIVE_SUBDIR = "Laguku"
+    const val LAGUKU_PLAYER_PACKAGE = "com.laguku.player"
+    const val ACTION_TRACK_INSTALLED = "com.laguku.player.ACTION_TRACK_INSTALLED"
+    const val EXTRA_AUDIO_URI = "extra_audio_uri"
+    const val EXTRA_TTML_URI = "extra_ttml_uri"
+    const val EXTRA_LRC_URI = "extra_lrc_uri"
+    const val EXTRA_TITLE = "extra_title"
+    const val EXTRA_ARTIST = "extra_artist"
     private val RELATIVE_MUSIC_PATH = "${Environment.DIRECTORY_MUSIC}/$RELATIVE_SUBDIR"
 
     fun install(
@@ -45,7 +53,8 @@ object MediaStoreInstaller {
         album: String,
         ttmlContent: String? = null,
         duplicatePolicy: DuplicatePolicy = DuplicatePolicy.REPLACE_OR_UPGRADE,
-        extraTempFiles: List<File> = emptyList()
+        extraTempFiles: List<File> = emptyList(),
+        taskId: String? = null
     ): InstalledMediaResult {
         val resolver = context.contentResolver
         val safeBase = sanitizeFileName(baseFileName).ifEmpty { "laguku_track_${System.currentTimeMillis()}" }
@@ -126,6 +135,14 @@ object MediaStoreInstaller {
             }.toTypedArray()
 
             MediaScannerConnection.scanFile(context.applicationContext, scannedPaths, null, null)
+            broadcastTrackInstalled(
+                context = context.applicationContext,
+                audioUri = audioUri,
+                lrcUri = insertedLrcUri,
+                ttmlUri = insertedTtmlUri,
+                title = title,
+                artist = artist
+            )
 
             return InstalledMediaResult(
                 audioUri = audioUri,
@@ -139,7 +156,7 @@ object MediaStoreInstaller {
             insertedTtmlUri?.let { runCatching { resolver.delete(it, null, null) } }
             throw t
         } finally {
-            cleanupTempFiles(context.cacheDir, listOf(tempAudioFile) + extraTempFiles)
+            cleanupTempFiles(context.cacheDir, listOf(tempAudioFile) + extraTempFiles, taskId)
         }
     }
 
@@ -220,15 +237,16 @@ object MediaStoreInstaller {
         }
     }
 
-    internal fun cleanupTempFiles(cacheDir: File, explicitFiles: List<File>) {
+    internal fun cleanupTempFiles(cacheDir: File, explicitFiles: List<File>, taskId: String? = null) {
         for (file in explicitFiles) {
             runCatching {
                 if (file.exists()) file.delete()
             }
         }
+        val prefix = if (!taskId.isNullOrBlank()) "laguku_tmp_${taskId}" else "laguku_tmp_"
         runCatching {
             cacheDir.listFiles()?.forEach { entry ->
-                if (entry.isFile && entry.name.startsWith("laguku_tmp_")) {
+                if (entry.isFile && entry.name.startsWith(prefix)) {
                     entry.delete()
                 }
             }
@@ -252,6 +270,27 @@ object MediaStoreInstaller {
                 }
             }
         }.getOrNull()
+    }
+
+    private fun broadcastTrackInstalled(
+        context: Context,
+        audioUri: Uri,
+        lrcUri: Uri?,
+        ttmlUri: Uri?,
+        title: String,
+        artist: String
+    ) {
+        val intent = Intent(ACTION_TRACK_INSTALLED).apply {
+            setPackage(LAGUKU_PLAYER_PACKAGE)
+            setData(audioUri)
+            putExtra(EXTRA_AUDIO_URI, audioUri.toString())
+            lrcUri?.let { putExtra(EXTRA_LRC_URI, it.toString()) }
+            ttmlUri?.let { putExtra(EXTRA_TTML_URI, it.toString()) }
+            putExtra(EXTRA_TITLE, title)
+            putExtra(EXTRA_ARTIST, artist)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        runCatching { context.sendBroadcast(intent) }
     }
 
     internal fun sanitizeFileName(raw: String): String {
