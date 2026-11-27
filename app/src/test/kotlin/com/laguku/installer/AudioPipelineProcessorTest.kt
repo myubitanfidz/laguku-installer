@@ -57,17 +57,33 @@ class AudioPipelineProcessorTest {
             assertEquals("RIFF", String(wavBytes, 0, 4, StandardCharsets.US_ASCII))
             assertTrue(String(wavBytes, StandardCharsets.UTF_8).contains("Tes gelombang asli"))
 
-            // 2. FLAC encoding (real STREAMINFO + verbatim frames + CRC) + Vorbis tagging
+            // 2. FLAC encoding (real STREAMINFO + RFC 9639 FIXED linear predictor + Rice coding) + Vorbis tagging
             val flacFile = File(tempDir, "tone.flac")
             AudioPipelineProcessor.encodePcmToFlac(pcm, flacFile)
             assertEquals(AudioFormat.FLAC, AudioPipelineProcessor.detectContainerFormat(flacFile))
+            assertTrue(
+                "Compressed FLAC (${flacFile.length()}) should be >= 35% smaller than raw PCM (${pcm.pcm16Le.size})",
+                flacFile.length() < (pcm.pcm16Le.size * 0.65).toLong()
+            )
             val rawFlac = flacFile.readBytes()
             assertEquals(0xFF, rawFlac[42].toInt() and 0xFF)
             assertEquals(0xF8, rawFlac[43].toInt() and 0xFF)
-            FlacVorbisTagger.writeFlacTags(flacFile, tags)
+            val replayGain = AudioPipelineProcessor.calculateReplayGain(pcm)
+            assertTrue(replayGain.trackGainDb.endsWith(" dB"))
+            val peakVal = replayGain.trackPeak.toDouble()
+            assertTrue(peakVal in 0.45..0.55)
+            FlacVorbisTagger.writeFlacTags(
+                flacFile,
+                tags.copy(
+                    replayGainTrackGain = replayGain.trackGainDb,
+                    replayGainTrackPeak = replayGain.trackPeak
+                )
+            )
             val taggedFlac = flacFile.readBytes()
             assertEquals(AudioFormat.FLAC, AudioPipelineProcessor.detectContainerFormat(flacFile))
-            assertTrue(String(taggedFlac, StandardCharsets.UTF_8).contains("TITLE=Nada 440Hz"))
+            val flacText = String(taggedFlac, StandardCharsets.UTF_8)
+            assertTrue(flacText.contains("TITLE=Nada 440Hz"))
+            assertTrue(flacText.contains("REPLAYGAIN_TRACK_GAIN=${replayGain.trackGainDb}"))
 
             // 3. MP3 encoding via pure-Java LAME + ID3v2.4 tagging
             val mp3File = File(tempDir, "tone.mp3")

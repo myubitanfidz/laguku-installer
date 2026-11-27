@@ -29,7 +29,9 @@ class TaggerBinaryFormatTest {
             SyncedLyricLine(14200L, "Suaramu terdengar olehku")
         ),
         coverArtBytes = dummyCoverJpeg,
-        coverArtMimeType = "image/jpeg"
+        coverArtMimeType = "image/jpeg",
+        replayGainTrackGain = "-6.42 dB",
+        replayGainTrackPeak = "0.912345"
     )
 
     @Test
@@ -69,6 +71,8 @@ class TaggerBinaryFormatTest {
                 val asText = String(payload, StandardCharsets.UTF_8)
                 assertTrue(asText.contains("TITLE=Suara Malam"))
                 assertTrue(asText.contains("LYRICS=$sampleLyrics"))
+                assertTrue(asText.contains("REPLAYGAIN_TRACK_GAIN=-6.42 dB"))
+                assertTrue(asText.contains("REPLAYGAIN_TRACK_PEAK=0.912345"))
             } else if (blockType == 6) {
                 sawPicture = true
                 val picType = readBeInt(payload, 0)
@@ -125,6 +129,7 @@ class TaggerBinaryFormatTest {
         val tagStr = String(tagBody, StandardCharsets.UTF_8)
         assertTrue(tagStr.startsWith("OpusTags"))
         assertTrue(tagStr.contains("LYRICS=$sampleLyrics"))
+        assertTrue(tagStr.contains("REPLAYGAIN_TRACK_GAIN=-6.42 dB"))
         val expectedB64 = Base64.getEncoder().encodeToString(
             FlacVorbisTagger.buildPictureBlockPayload(dummyCoverJpeg, "image/jpeg")
         )
@@ -145,6 +150,9 @@ class TaggerBinaryFormatTest {
         val tagString = String(tagged, 10, tagSize, StandardCharsets.UTF_8)
         assertTrue(tagString.contains("TIT2"))
         assertTrue(tagString.contains("TPE1"))
+        assertTrue(tagString.contains("TXXX"))
+        assertTrue(tagString.contains("REPLAYGAIN_TRACK_GAIN"))
+        assertTrue(tagString.contains("-6.42 dB"))
         assertTrue(tagString.contains("USLT"))
         assertTrue(tagString.contains("SYLT"))
         assertTrue(tagString.contains("APIC"))
@@ -181,6 +189,7 @@ class TaggerBinaryFormatTest {
         assertTrue(id3ChunkPos >= 44)
         val id3ChunkLen = readLeInt(tagged, id3ChunkPos + 4)
         assertEquals("ID3", String(tagged, id3ChunkPos + 8, 3, StandardCharsets.US_ASCII))
+        assertTrue(String(tagged, id3ChunkPos, tagged.size - id3ChunkPos, StandardCharsets.UTF_8).contains("REPLAYGAIN_TRACK_GAIN"))
         assertTrue(containsSubarray(tagged, dummyCoverJpeg))
         val expectedEnd = id3ChunkPos + 8 + id3ChunkLen + (id3ChunkLen and 1)
         assertEquals(tagged.size, expectedEnd)
@@ -229,7 +238,12 @@ class TaggerBinaryFormatTest {
         // Verify metadata atoms & cover bytes exist inside ilst
         assertTrue(indexOfAscii(tagged, "ilst") in ftyp.size until newMdatOffset)
         assertTrue(indexOfAscii(tagged, "covr") in ftyp.size until newMdatOffset)
-        assertTrue(String(tagged, ftyp.size, newMoovSize, StandardCharsets.UTF_8).contains(sampleLyrics))
+        assertTrue(indexOfAscii(tagged, "----") in ftyp.size until newMdatOffset)
+        val moovUtf8 = String(tagged, ftyp.size, newMoovSize, StandardCharsets.UTF_8)
+        assertTrue(moovUtf8.contains(sampleLyrics))
+        assertTrue(moovUtf8.contains("com.apple.iTunes"))
+        assertTrue(moovUtf8.contains("REPLAYGAIN_TRACK_GAIN"))
+        assertTrue(moovUtf8.contains("-6.42 dB"))
         assertTrue(containsSubarray(tagged, dummyCoverJpeg))
     }
 
