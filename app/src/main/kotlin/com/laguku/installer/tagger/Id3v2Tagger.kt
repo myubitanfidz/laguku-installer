@@ -93,6 +93,12 @@ object Id3v2Tagger {
         if (tags.date.isNotEmpty()) frames.write(buildTextFrame("TDRC", tags.date))
         if (tags.lyrics.isNotEmpty()) frames.write(buildUsltFrame(tags.lyrics))
         if (tags.syncedLyrics.isNotEmpty()) frames.write(buildSyltFrame(tags.syncedLyrics))
+        if (tags.replayGainTrackGain.isNotEmpty()) {
+            frames.write(buildTxxxFrame("REPLAYGAIN_TRACK_GAIN", tags.replayGainTrackGain))
+        }
+        if (tags.replayGainTrackPeak.isNotEmpty()) {
+            frames.write(buildTxxxFrame("REPLAYGAIN_TRACK_PEAK", tags.replayGainTrackPeak))
+        }
 
         val cover = tags.coverArtBytes
         if (cover != null && cover.isNotEmpty()) {
@@ -116,6 +122,17 @@ object Id3v2Tagger {
         payload.write(ENCODING_UTF8)
         payload.write(textBytes)
         return wrapFrame(frameId, payload.toByteArray())
+    }
+
+    private fun buildTxxxFrame(description: String, value: String): ByteArray {
+        val descBytes = description.toByteArray(StandardCharsets.UTF_8)
+        val valBytes = value.toByteArray(StandardCharsets.UTF_8)
+        val payload = ByteArrayOutputStream(2 + descBytes.size + valBytes.size)
+        payload.write(ENCODING_UTF8)
+        payload.write(descBytes)
+        payload.write(0x00)
+        payload.write(valBytes)
+        return wrapFrame("TXXX", payload.toByteArray())
     }
 
     private fun buildUsltFrame(lyrics: String): ByteArray {

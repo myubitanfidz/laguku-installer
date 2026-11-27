@@ -34,6 +34,20 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.log10
+import kotlin.math.sqrt
+
+data class ReplayGainInfo(
+    val trackGainDb: String,
+    val trackPeak: String
+)
+
+data class ProcessedAudioResult(
+    val file: File,
+    val replayGain: ReplayGainInfo?
+)
 
 data class PcmAudioData(
     val pcm16Le: ByteArray,
@@ -85,7 +99,15 @@ object AudioPipelineProcessor {
         workDir: File,
         taskId: String,
         onProgress: (Int) -> Unit
-    ): File {
+    ): File = processAudioWithAnalysis(sourceUrl, targetFormat, workDir, taskId, onProgress).file
+
+    fun processAudioWithAnalysis(
+        sourceUrl: String,
+        targetFormat: AudioFormat,
+        workDir: File,
+        taskId: String,
+        onProgress: (Int) -> Unit
+    ): ProcessedAudioResult {
         val rawDownload = File(workDir, "laguku_tmp_${taskId}_src.bin")
         val targetFile = File(workDir, "laguku_tmp_${taskId}.${targetFormat.extension}")
 
@@ -96,15 +118,17 @@ object AudioPipelineProcessor {
 
             val detected = detectContainerFormat(rawDownload)
             if (detected == targetFormat) {
+                val gain = runCatching { calculateReplayGain(decodeToPcm16(rawDownload)) }.getOrNull()
                 if (!rawDownload.renameTo(targetFile)) {
                     rawDownload.copyTo(targetFile, overwrite = true)
                 }
                 onProgress(100)
-                return targetFile
+                return ProcessedAudioResult(targetFile, gain)
             }
 
             onProgress(60)
             val pcm = decodeToPcm16(rawDownload)
+            val gain = calculateReplayGain(pcm)
             onProgress(80)
 
             when (targetFormat) {
@@ -115,12 +139,43 @@ object AudioPipelineProcessor {
                 AudioFormat.OPUS -> encodePcmToOpus(pcm, targetFile)
             }
             onProgress(100)
-            return targetFile
+            return ProcessedAudioResult(targetFile, gain)
         } finally {
             runCatching {
                 if (rawDownload.exists()) rawDownload.delete()
             }
         }
+    }
+
+    /**
+     * Computes `REPLAYGAIN_TRACK_GAIN` (referenced to -18.0 dBFS RMS target) and `REPLAYGAIN_TRACK_PEAK`
+     * from 16-bit signed PCM samples.
+     */
+    fun calculateReplayGain(pcm: PcmAudioData): ReplayGainInfo {
+        val totalSamples = pcm.pcm16Le.size / 2
+        if (totalSamples <= 0) {
+            return ReplayGainInfo("+0.00 dB", "0.000000")
+        }
+
+        var sumSquares = 0.0
+        var maxAbs = 0
+        for (i in 0 until totalSamples) {
+            val sample = readLeShort(pcm.pcm16Le, i * 2).toInt()
+            val absSample = if (sample < 0) -sample else sample
+            if (absSample > maxAbs) maxAbs = absSample
+            val norm = sample.toDouble() / 32768.0
+            sumSquares += norm * norm
+        }
+
+        val rms = sqrt(sumSquares / totalSamples.toDouble()).coerceAtLeast(1e-9)
+        val rmsDbfs = 20.0 * log10(rms)
+        val gainDb = (-18.0 - rmsDbfs).coerceIn(-24.0, 12.0)
+        val peak = (maxAbs.toDouble() / 32768.0).coerceIn(0.0, 1.0)
+
+        return ReplayGainInfo(
+            trackGainDb = String.format(Locale.US, "%+.2f dB", gainDb),
+            trackPeak = String.format(Locale.US, "%.6f", peak)
+        )
     }
 
     fun downloadAudioStream(
@@ -356,8 +411,9 @@ object AudioPipelineProcessor {
     }
 
     /**
-     * Pure-Kotlin RFC 9639 lossless FLAC encoder using verbatim 16-bit subframes,
-     * valid `STREAMINFO` (sample rate, channel count, MD5), and frame CRC-8 + CRC-16.
+     * Pure-Kotlin RFC 9639 lossless FLAC encoder using FIXED linear predictor
+     * (orders 0..4) with optimal 4-bit Rice residual coding (falling back to verbatim
+     * only when a block is incompressible), valid `STREAMINFO`, and frame CRC-8 + CRC-16.
      */
     fun encodePcmToFlac(pcm: PcmAudioData, outFile: File) {
         val channels = pcm.channelCount.coerceIn(1, 8)
@@ -375,14 +431,11 @@ object AudioPipelineProcessor {
             out.write(34)
 
             val streamInfo = ByteArray(34)
-            // min/max block size = 4096
             streamInfo[0] = (blockSizeMax ushr 8).toByte()
             streamInfo[1] = (blockSizeMax and 0xFF).toByte()
             streamInfo[2] = (blockSizeMax ushr 8).toByte()
             streamInfo[3] = (blockSizeMax and 0xFF).toByte()
-            // min/max frame size = 0 (bytes 4..9 remain 0)
 
-            // 20-bit sampleRate | 3-bit (channels-1) | 5-bit (bps-1=15) | 36-bit totalSamples
             val packedHigh = (pcm.sampleRate.toLong() shl 12) or
                 (((channels - 1).toLong() and 0x7L) shl 9) or
                 (15L shl 4) or
@@ -401,16 +454,20 @@ object AudioPipelineProcessor {
             var frameNumber = 0
             val srCode = flacSampleRateCode(pcm.sampleRate)
             val frameBuf = ByteArrayOutputStream(blockSizeMax * bytesPerFrame + 32)
+            val channelSamples = IntArray(blockSizeMax)
+            val residuals = IntArray(blockSizeMax)
+            val candidateResiduals = IntArray(blockSizeMax)
+            val bitWriter = FlacBitWriter(blockSizeMax * bytesPerFrame + 64)
 
             while (sampleOffset < totalSamples.toInt()) {
                 val blockSize = minOf(blockSizeMax, totalSamples.toInt() - sampleOffset)
                 frameBuf.reset()
 
-                val bsCode = if (blockSize == 4096) 0x0C else 0x07 // 0x07 = 16-bit (blockSize - 1)
+                val bsCode = if (blockSize == 4096) 0x0C else 0x07
                 frameBuf.write(0xFF)
                 frameBuf.write(0xF8) // sync + fixed block size strategy (0)
                 frameBuf.write((bsCode shl 4) or srCode)
-                frameBuf.write((((channels - 1) and 0x0F) shl 4) or (0x04 shl 1)) // 16-bit sample size (code 4)
+                frameBuf.write((((channels - 1) and 0x0F) shl 4) or (0x04 shl 1))
                 writeFlacUtf8Number(frameBuf, frameNumber.toLong())
 
                 if (bsCode == 0x07) {
@@ -427,18 +484,25 @@ object AudioPipelineProcessor {
                 val headerBytes = frameBuf.toByteArray()
                 frameBuf.write(computeFlacCrc8(headerBytes))
 
-                // Write verbatim subframe per channel
+                bitWriter.reset()
+                bitWriter.writeBytes(frameBuf.toByteArray())
+
                 for (ch in 0 until channels) {
-                    frameBuf.write(0x02) // zero bit + 000001 verbatim + 0 wasted bits
                     for (s in 0 until blockSize) {
                         val byteIdx = ((sampleOffset + s) * channels + ch) * 2
-                        val sample = readLeShort(pcm.pcm16Le, byteIdx)
-                        frameBuf.write((sample.toInt() ushr 8) and 0xFF)
-                        frameBuf.write(sample.toInt() and 0xFF)
+                        channelSamples[s] = readLeShort(pcm.pcm16Le, byteIdx).toInt()
                     }
+                    encodeFlacChannelSubframe(
+                        samples = channelSamples,
+                        blockSize = blockSize,
+                        residuals = residuals,
+                        scratch = candidateResiduals,
+                        bitWriter = bitWriter
+                    )
                 }
 
-                val frameWithoutCrc = frameBuf.toByteArray()
+                bitWriter.alignToByte()
+                val frameWithoutCrc = bitWriter.toByteArray()
                 val crc16 = computeFlacCrc16(frameWithoutCrc)
                 out.write(frameWithoutCrc)
                 out.write((crc16 ushr 8) and 0xFF)
@@ -446,6 +510,159 @@ object AudioPipelineProcessor {
 
                 sampleOffset += blockSize
                 frameNumber++
+            }
+        }
+    }
+
+    private fun encodeFlacChannelSubframe(
+        samples: IntArray,
+        blockSize: Int,
+        residuals: IntArray,
+        scratch: IntArray,
+        bitWriter: FlacBitWriter
+    ) {
+        val maxOrder = minOf(4, blockSize - 1)
+        var bestOrder = 0
+        var bestAbsSum = Long.MAX_VALUE
+
+        for (order in 0..maxOrder) {
+            var absSum = 0L
+            for (i in order until blockSize) {
+                val r = when (order) {
+                    0 -> samples[i]
+                    1 -> samples[i] - samples[i - 1]
+                    2 -> samples[i] - 2 * samples[i - 1] + samples[i - 2]
+                    3 -> samples[i] - 3 * samples[i - 1] + 3 * samples[i - 2] - samples[i - 3]
+                    else -> samples[i] - 4 * samples[i - 1] + 6 * samples[i - 2] - 4 * samples[i - 3] + samples[i - 4]
+                }
+                scratch[i] = r
+                absSum += abs(r).toLong()
+            }
+            if (absSum < bestAbsSum) {
+                bestAbsSum = absSum
+                bestOrder = order
+                System.arraycopy(scratch, order, residuals, order, blockSize - order)
+            }
+        }
+
+        val residualCount = blockSize - bestOrder
+        var bestK = 0
+        var bestRiceBits = Long.MAX_VALUE
+        var maxQuotientAtBestK = Int.MAX_VALUE
+
+        if (residualCount > 0) {
+            for (k in 0..14) {
+                var bits = 0L
+                var maxQ = 0
+                for (i in bestOrder until blockSize) {
+                    val r = residuals[i]
+                    val u = if (r >= 0) (r shl 1) else ((-r shl 1) - 1)
+                    val q = u ushr k
+                    if (q > maxQ) maxQ = q
+                    bits += q.toLong() + 1L + k.toLong()
+                    if (bits >= bestRiceBits) break
+                }
+                if (bits < bestRiceBits) {
+                    bestRiceBits = bits
+                    bestK = k
+                    maxQuotientAtBestK = maxQ
+                }
+            }
+        } else {
+            bestRiceBits = 0L
+            maxQuotientAtBestK = 0
+        }
+
+        val fixedTotalBits = 8L + (bestOrder * 16L) + 10L + bestRiceBits
+        val verbatimTotalBits = 8L + (blockSize * 16L)
+
+        if (fixedTotalBits < verbatimTotalBits && maxQuotientAtBestK <= 4096) {
+            // FIXED subframe type = 001xxx -> (0x08 + order) << 1
+            bitWriter.writeBits((0x08 + bestOrder) shl 1, 8)
+            for (i in 0 until bestOrder) {
+                bitWriter.writeBits(samples[i] and 0xFFFF, 16)
+            }
+            bitWriter.writeBits(0, 2) // Rice coding method 00 (4-bit Rice parameter)
+            bitWriter.writeBits(0, 4) // partition order 0
+            bitWriter.writeBits(bestK, 4) // Rice parameter k
+            val remMask = (1 shl bestK) - 1
+            for (i in bestOrder until blockSize) {
+                val r = residuals[i]
+                val u = if (r >= 0) (r shl 1) else ((-r shl 1) - 1)
+                val q = u ushr bestK
+                bitWriter.writeUnary(q)
+                if (bestK > 0) {
+                    bitWriter.writeBits(u and remMask, bestK)
+                }
+            }
+        } else {
+            // Verbatim fallback when residuals cannot be compressed
+            bitWriter.writeBits(0x02, 8)
+            for (i in 0 until blockSize) {
+                bitWriter.writeBits(samples[i] and 0xFFFF, 16)
+            }
+        }
+    }
+
+    private class FlacBitWriter(initialCapacity: Int) {
+        private var buf = ByteArray(initialCapacity)
+        private var bytePos = 0
+        private var currentByte = 0
+        private var bitCount = 0
+
+        fun reset() {
+            bytePos = 0
+            currentByte = 0
+            bitCount = 0
+        }
+
+        fun writeBytes(bytes: ByteArray) {
+            for (b in bytes) writeBits(b.toInt() and 0xFF, 8)
+        }
+
+        fun writeBits(value: Int, count: Int) {
+            var remaining = count
+            while (remaining > 0) {
+                val take = minOf(remaining, 8 - bitCount)
+                val shift = remaining - take
+                val bits = (value ushr shift) and ((1 shl take) - 1)
+                currentByte = (currentByte shl take) or bits
+                bitCount += take
+                remaining -= take
+                if (bitCount == 8) {
+                    ensureCapacity(bytePos + 1)
+                    buf[bytePos++] = currentByte.toByte()
+                    currentByte = 0
+                    bitCount = 0
+                }
+            }
+        }
+
+        fun writeUnary(zeroCount: Int) {
+            var zeros = zeroCount
+            while (zeros >= 8) {
+                writeBits(0, 8)
+                zeros -= 8
+            }
+            if (zeros > 0) writeBits(0, zeros)
+            writeBits(1, 1)
+        }
+
+        fun alignToByte() {
+            if (bitCount > 0) {
+                currentByte = currentByte shl (8 - bitCount)
+                ensureCapacity(bytePos + 1)
+                buf[bytePos++] = currentByte.toByte()
+                currentByte = 0
+                bitCount = 0
+            }
+        }
+
+        fun toByteArray(): ByteArray = buf.copyOf(bytePos)
+
+        private fun ensureCapacity(needed: Int) {
+            if (needed > buf.size) {
+                buf = buf.copyOf(maxOf(buf.size * 2, needed))
             }
         }
     }

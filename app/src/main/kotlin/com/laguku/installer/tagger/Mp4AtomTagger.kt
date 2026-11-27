@@ -83,6 +83,12 @@ object Mp4AtomTagger {
         if (tags.album.isNotEmpty()) ilstPayload.write(buildTextIlstItem("\u00A9alb", tags.album))
         if (tags.date.isNotEmpty()) ilstPayload.write(buildTextIlstItem("\u00A9day", tags.date))
         if (tags.lyrics.isNotEmpty()) ilstPayload.write(buildTextIlstItem("\u00A9lyr", tags.lyrics))
+        if (tags.replayGainTrackGain.isNotEmpty()) {
+            ilstPayload.write(buildFreeformAtom("com.apple.iTunes", "REPLAYGAIN_TRACK_GAIN", tags.replayGainTrackGain))
+        }
+        if (tags.replayGainTrackPeak.isNotEmpty()) {
+            ilstPayload.write(buildFreeformAtom("com.apple.iTunes", "REPLAYGAIN_TRACK_PEAK", tags.replayGainTrackPeak))
+        }
 
         val cover = tags.coverArtBytes
         if (cover != null && cover.isNotEmpty()) {
@@ -110,6 +116,31 @@ object Mp4AtomTagger {
 
     private fun buildTextIlstItem(atomName: String, text: String): ByteArray {
         return buildDataIlstItem(atomName, TYPE_UTF8, text.toByteArray(StandardCharsets.UTF_8))
+    }
+
+    private fun buildFreeformAtom(mean: String, name: String, value: String): ByteArray {
+        val meanPayload = ByteArrayOutputStream()
+        writeBeInt(meanPayload, 0) // FullBox version + flags
+        meanPayload.write(mean.toByteArray(StandardCharsets.UTF_8))
+        val meanBox = wrapBox("mean", meanPayload.toByteArray())
+
+        val namePayload = ByteArrayOutputStream()
+        writeBeInt(namePayload, 0)
+        namePayload.write(name.toByteArray(StandardCharsets.UTF_8))
+        val nameBox = wrapBox("name", namePayload.toByteArray())
+
+        val valBytes = value.toByteArray(StandardCharsets.UTF_8)
+        val dataPayload = ByteArrayOutputStream(8 + valBytes.size)
+        writeBeInt(dataPayload, TYPE_UTF8)
+        writeBeInt(dataPayload, 0)
+        dataPayload.write(valBytes)
+        val dataBox = wrapBox("data", dataPayload.toByteArray())
+
+        val combined = ByteArrayOutputStream(meanBox.size + nameBox.size + dataBox.size)
+        combined.write(meanBox)
+        combined.write(nameBox)
+        combined.write(dataBox)
+        return wrapBox("----", combined.toByteArray())
     }
 
     private fun buildDataIlstItem(atomName: String, dataType: Int, valueBytes: ByteArray): ByteArray {

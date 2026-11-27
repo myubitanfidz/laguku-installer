@@ -174,6 +174,12 @@ object FlacVorbisTagger {
         if (tags.album.isNotBlank()) entries.add("ALBUM=${tags.album}")
         if (tags.date.isNotBlank()) entries.add("DATE=${tags.date}")
         if (tags.lyrics.isNotBlank()) entries.add("LYRICS=${tags.lyrics}")
+        if (tags.replayGainTrackGain.isNotBlank()) {
+            entries.add("REPLAYGAIN_TRACK_GAIN=${tags.replayGainTrackGain}")
+        }
+        if (tags.replayGainTrackPeak.isNotBlank()) {
+            entries.add("REPLAYGAIN_TRACK_PEAK=${tags.replayGainTrackPeak}")
+        }
 
         val cover = tags.coverArtBytes
         if (includePictureField && cover != null && cover.isNotEmpty()) {
