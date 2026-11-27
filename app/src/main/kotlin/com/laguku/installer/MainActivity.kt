@@ -28,6 +28,7 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.button.MaterialButton
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.snackbar.Snackbar
 import com.laguku.installer.installer.FullAudioResolver
 import com.laguku.installer.installer.MusicInstallService
@@ -36,7 +37,9 @@ import com.laguku.installer.model.AudioFormat
 import com.laguku.installer.model.InstallState
 import com.laguku.installer.model.InstallTask
 import com.laguku.installer.ui.LiquidGlassCardView
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : AppCompatActivity() {
 
@@ -51,10 +54,19 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvFormatProfile: TextView
     private lateinit var queueAdapter: InstallQueueAdapter
 
-    private val notificationPermissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
+    private val permissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
     ) { _ ->
-        // ForegroundService runs regardless; notification visibility is optional.
+        // ForegroundService runs regardless; notification and storage permissions are optional.
+    }
+
+    private val openAudioLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri == null) return@registerForActivityResult
+        requestPermissionsIfNeeded()
+        MusicInstallService.enqueueLocalRetag(this, uri)
+        Snackbar.make(rootContainer, "Menambahkan tugas re-tag audio lokal...", Snackbar.LENGTH_SHORT).show()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -69,23 +81,42 @@ class MainActivity : AppCompatActivity() {
         etSpotifyClientSecret = findViewById(R.id.etSpotifyClientSecret)
         tvFormatProfile = findViewById(R.id.tvFormatProfile)
         val chipsContainer = findViewById<LinearLayout>(R.id.formatChipsContainer)
+        val tvAdvancedSettingsToggle = findViewById<TextView>(R.id.tvAdvancedSettingsToggle)
+        val advancedSettingsContainer = findViewById<View>(R.id.advancedSettingsContainer)
         val btnSaveBackend = findViewById<View>(R.id.btnSaveBackend)
-        val tvSpotifyCredsToggle = findViewById<TextView>(R.id.tvSpotifyCredsToggle)
-        val spotifyCredsContainer = findViewById<View>(R.id.spotifyCredsContainer)
         val btnSaveSpotifyCreds = findViewById<View>(R.id.btnSaveSpotifyCreds)
+        val btnSearchCandidates = findViewById<View>(R.id.btnSearchCandidates)
+        val btnLocalRetag = findViewById<View>(R.id.btnLocalRetag)
         val btnInstall = findViewById<MaterialButton>(R.id.btnInstall)
         val rvQueue = findViewById<RecyclerView>(R.id.rvInstallQueue)
 
         applyEdgeToEdgeInsets()
         setupFormatSelector(chipsContainer)
-        setupCustomBackendSettings(btnSaveBackend)
-        setupSpotifyCredentialsSettings(tvSpotifyCredsToggle, spotifyCredsContainer, btnSaveSpotifyCreds)
+        setupUnifiedAdvancedSettings(
+            toggle = tvAdvancedSettingsToggle,
+            container = advancedSettingsContainer,
+            btnSaveBackend = btnSaveBackend,
+            btnSaveSpotifyCreds = btnSaveSpotifyCreds
+        )
 
         queueAdapter = InstallQueueAdapter { task, completed ->
             openInLagukuPlayer(completed.audioUri, task.format.mimeType)
         }
         rvQueue.layoutManager = LinearLayoutManager(this)
         rvQueue.adapter = queueAdapter
+
+        btnSearchCandidates.setOnClickListener {
+            val query = etSongQuery.text?.toString()?.trim().orEmpty()
+            if (query.isEmpty()) {
+                Snackbar.make(rootContainer, "Ketik judul lagu untuk mencari kandidat.", Snackbar.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            launchCandidatePicker(query)
+        }
+
+        btnLocalRetag.setOnClickListener {
+            openAudioLauncher.launch(arrayOf("audio/*"))
+        }
 
         btnInstall.setOnClickListener {
             val rawInput = etSongQuery.text?.toString().orEmpty()
@@ -98,7 +129,7 @@ class MainActivity : AppCompatActivity() {
                 return@setOnClickListener
             }
 
-            requestNotificationPermissionIfNeeded()
+            requestPermissionsIfNeeded()
             for (item in batchItems) {
                 MusicInstallService.enqueue(this, item, selectedFormat)
             }
@@ -125,10 +156,26 @@ class MainActivity : AppCompatActivity() {
         handleShareIntent(intent)
     }
 
-    private fun setupCustomBackendSettings(btnSaveBackend: View) {
+    private fun setupUnifiedAdvancedSettings(
+        toggle: TextView,
+        container: View,
+        btnSaveBackend: View,
+        btnSaveSpotifyCreds: View
+    ) {
         val prefs = getSharedPreferences(FullAudioResolver.PREFS_NAME, MODE_PRIVATE)
-        val saved = prefs.getString(FullAudioResolver.KEY_CUSTOM_BACKEND_URL, "").orEmpty()
-        etCustomBackendUrl.setText(saved)
+        etCustomBackendUrl.setText(prefs.getString(FullAudioResolver.KEY_CUSTOM_BACKEND_URL, "").orEmpty())
+        etSpotifyClientId.setText(prefs.getString(SpotifyLinkResolver.KEY_SPOTIFY_CLIENT_ID, "").orEmpty())
+        etSpotifyClientSecret.setText(prefs.getString(SpotifyLinkResolver.KEY_SPOTIFY_CLIENT_SECRET, "").orEmpty())
+
+        toggle.setOnClickListener {
+            val expanding = container.visibility != View.VISIBLE
+            container.visibility = if (expanding) View.VISIBLE else View.GONE
+            toggle.text = if (expanding) {
+                "Pengaturan Lanjutan (Backend & Spotify) ▾"
+            } else {
+                "Pengaturan Lanjutan (Backend & Spotify) ▸"
+            }
+        }
 
         btnSaveBackend.setOnClickListener {
             val url = etCustomBackendUrl.text?.toString()?.trim().orEmpty()
@@ -140,28 +187,8 @@ class MainActivity : AppCompatActivity() {
             }
             Snackbar.make(rootContainer, msg, Snackbar.LENGTH_SHORT).show()
         }
-    }
 
-    private fun setupSpotifyCredentialsSettings(
-        toggle: TextView,
-        container: View,
-        btnSave: View
-    ) {
-        val prefs = getSharedPreferences(FullAudioResolver.PREFS_NAME, MODE_PRIVATE)
-        etSpotifyClientId.setText(prefs.getString(SpotifyLinkResolver.KEY_SPOTIFY_CLIENT_ID, "").orEmpty())
-        etSpotifyClientSecret.setText(prefs.getString(SpotifyLinkResolver.KEY_SPOTIFY_CLIENT_SECRET, "").orEmpty())
-
-        toggle.setOnClickListener {
-            val expanding = container.visibility != View.VISIBLE
-            container.visibility = if (expanding) View.VISIBLE else View.GONE
-            toggle.text = if (expanding) {
-                "Kredensial Spotify Web API (Opsional) ▾"
-            } else {
-                "Kredensial Spotify Web API (Opsional) ▸"
-            }
-        }
-
-        btnSave.setOnClickListener {
+        btnSaveSpotifyCreds.setOnClickListener {
             val cid = etSpotifyClientId.text?.toString()?.trim().orEmpty()
             val csec = etSpotifyClientSecret.text?.toString()?.trim().orEmpty()
             prefs.edit()
@@ -177,12 +204,45 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun launchCandidatePicker(query: String) {
+        Snackbar.make(rootContainer, "Mencari 5 kandidat terbaik...", Snackbar.LENGTH_SHORT).show()
+        lifecycleScope.launch {
+            val candidates = withContext(Dispatchers.IO) {
+                MusicInstallService.searchCandidates(query)
+            }
+            if (isFinishing || isDestroyed) return@launch
+            if (candidates.isEmpty()) {
+                Snackbar.make(rootContainer, "Tidak ada kandidat ditemukan untuk \"$query\".", Snackbar.LENGTH_SHORT).show()
+                return@launch
+            }
+            val labels = candidates.map { item ->
+                val albumPart = if (item.album.isNotEmpty()) " (${item.album})" else ""
+                "${item.artist} — ${item.title}$albumPart"
+            }.toTypedArray()
+
+            MaterialAlertDialogBuilder(this@MainActivity)
+                .setTitle("Pilih Lagu")
+                .setItems(labels) { _, which ->
+                    val chosen = candidates[which]
+                    requestPermissionsIfNeeded()
+                    MusicInstallService.enqueue(
+                        this@MainActivity,
+                        "${chosen.artist} - ${chosen.title}",
+                        selectedFormat
+                    )
+                    etSongQuery.text?.clear()
+                }
+                .setNegativeButton("Batal", null)
+                .show()
+        }
+    }
+
     private fun handleShareIntent(incoming: Intent?) {
         if (incoming?.action != Intent.ACTION_SEND) return
         val sharedRaw = incoming.getStringExtra(Intent.EXTRA_TEXT) ?: return
         val extracted = FullAudioResolver.extractSharedQuery(sharedRaw) ?: return
         incoming.removeExtra(Intent.EXTRA_TEXT)
-        requestNotificationPermissionIfNeeded()
+        requestPermissionsIfNeeded()
         MusicInstallService.enqueue(this, extracted, selectedFormat)
         Snackbar.make(rootContainer, "Ditambahkan dari Share Sheet: $extracted", Snackbar.LENGTH_SHORT).show()
     }
@@ -238,15 +298,19 @@ class MainActivity : AppCompatActivity() {
         tvFormatProfile.text = "${selectedFormat.bitrateProfile} • ${selectedFormat.containerSpec}"
     }
 
-    private fun requestNotificationPermissionIfNeeded() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val granted = ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.POST_NOTIFICATIONS
-            ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) {
-                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+    private fun requestPermissionsIfNeeded() {
+        val needed = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+                add(Manifest.permission.READ_MEDIA_AUDIO)
+            } else {
+                add(Manifest.permission.READ_EXTERNAL_STORAGE)
             }
+        }.filter { perm ->
+            ContextCompat.checkSelfPermission(this, perm) != PackageManager.PERMISSION_GRANTED
+        }
+        if (needed.isNotEmpty()) {
+            permissionLauncher.launch(needed.toTypedArray())
         }
     }
 
@@ -312,6 +376,7 @@ class MainActivity : AppCompatActivity() {
                 tvTitle.text = task.title
                 tvArtist.text = task.artist
                 tvBadge.text = task.format.extension.uppercase()
+                card.setAmbientTintColor(task.dominantColor)
 
                 val pct = task.progressPercent.coerceIn(0, 100)
                 tvPercent.text = "$pct%"
